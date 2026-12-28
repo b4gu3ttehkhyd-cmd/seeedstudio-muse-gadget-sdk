@@ -666,6 +666,7 @@ void muse_audio_write_end(void)
     if (s_chain) {
         static const int16_t zeros[MUSE_SPK_DSP_LOOKAHEAD];
         muse_audio_write(zeros, MUSE_SPK_DSP_LOOKAHEAD);   /* the look-ahead's last 2 ms out */
+        muse_spk_chain_reset(s_chain);   /* no DSP state buildup across replies (crackle that only a reset cleared) */
     }
 }
 
