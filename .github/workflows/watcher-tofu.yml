@@ -1,0 +1,117 @@
+# Copyright (c) 2026 Tofu SenseCAP Watcher Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+name: Watcher Tofu firmware
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main, 'feat/watcher-tofu*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-watcher-tofu:
+    name: Build SenseCAP Watcher (Tofu Phase 1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    container:
+      image: espressif/idf:v6.0.3
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Build SenseCAP Watcher Tofu firmware (ESP-IDF v6.0.3)
+        working-directory: esp32
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          . "$IDF_PATH/export.sh" > /dev/null
+          idf.py -B build -DIDF_TARGET=esp32s3 -DSDKCONFIG=build/sdkconfig \
+            -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;devices/sdkconfig.muse;devices/sdkconfig.muse-sensecap-watcher;devices/sdkconfig.muse-sensecap-watcher-tofu" \
+            build
+
+      - name: Verify Phase 1 sdkconfig options and app partition fit
+        working-directory: esp32
+        run: |
+          set -euo pipefail
+          for opt in \
+            "CONFIG_MUSE_BOARD_SENSECAP_WATCHER=y" \
+            "CONFIG_MUSE_REALTIME_VOICE=y" \
+            "CONFIG_MUSE_WATCHER_CAMERA=y" \
+            "CONFIG_MUSE_STACKS_IN_PSRAM=y" \
+            "CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512" \
+            "CONFIG_MUSE_CHARM_UI=y" \
+            "CONFIG_MUSE_TOFU_AVATAR=y" \
+            "CONFIG_MUSE_UI_THEME=y" \
+            "CONFIG_MUSE_EMOJI=y" \
+            "CONFIG_MUSE_REPLY_NOTIFY=y" \
+            "CONFIG_MUSE_RESEND_NOTES=y" \
+            "CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y"
+          do
+            grep -qx "$opt" build/sdkconfig || { echo "::error::Missing $opt in build/sdkconfig"; exit 1; }
+          done
+          if grep -qx "CONFIG_MUSE_CJK_FONT=y" build/sdkconfig; then
+            echo "::error::CONFIG_MUSE_CJK_FONT must stay disabled in English-only Phase 1"
+            exit 1
+          fi
+          size=$(stat -c%s build/muse-gadget.bin)
+          max=$((4 * 1024 * 1024))
+          echo "muse-gadget.bin size: $size / $max bytes ($(( size * 100 / max ))%)"
+          [ "$size" -lt "$max" ] || { echo "::error::muse-gadget.bin exceeds 4 MB ota_0 slot"; exit 1; }
+
+      - name: Package downloadable separate firmware parts (NVS-safe)
+        working-directory: esp32
+        run: |
+          set -euo pipefail
+          out="../out/watcher-tofu-parts"
+          mkdir -p "$out"
+          cp build/bootloader/bootloader.bin "$out/bootloader.bin"
+          cp build/partition_table/partition-table.bin "$out/partition-table.bin"
+          cp build/ota_data_initial.bin "$out/ota_data_initial.bin"
+          cp build/muse-gadget.bin "$out/muse-gadget.bin"
+          cp build/flasher_args.json "$out/flasher_args.json"
+          cp tools/muse/paced_esptool.py "$out/paced_esptool.py"
+          cp tools/muse/flash_watcher_com15.ps1 "$out/flash_watcher_com15.ps1"
+          cp tools/muse/rollback_watcher_com15.ps1 "$out/rollback_watcher_com15.ps1"
+          printf '%s\n' \
+            '--flash_mode dio --flash_freq 80m --flash_size 32MB' \
+            '0x0 bootloader.bin' \
+            '0x10000 partition-table.bin' \
+            '0x1d000 ota_data_initial.bin' \
+            '0x20000 muse-gadget.bin' \
+            > "$out/flash_args"
+          printf '%s\n' \
+            'Tofu SenseCAP Watcher - Phase 1 Non-Destructive Paced Flash (COM15)' \
+            '===================================================================' \
+            'HARDWARE SAFETY:' \
+            '- NEVER flash COM14 (Himax WiseEye2 camera core).' \
+            '- ALWAYS flash COM15 (ESP32-S3 CH342) at 115200 baud with paced_esptool.py.' \
+            '- NEVER run erase-flash (NVS at 0x11000-0x1CFFF holds pairing, Wi-Fi, SDK token).' \
+            '' \
+            '1. Close any open serial monitor on COM15.' \
+            '2. Optional NVS backup + safe app-only flash (recommended on stock 1.0.0+g9fc4b306):' \
+            '     powershell -ExecutionPolicy Bypass -File .\flash_watcher_com15.ps1 -Port COM15 -BackupNvs' \
+            '3. Full separate-parts flash (still skips 0x11000 NVS completely):' \
+            '     powershell -ExecutionPolicy Bypass -File .\flash_watcher_com15.ps1 -Port COM15 -FullParts' \
+            '4. SDK token check: if your mgst_... token was not previously stored in NVS,' \
+            '   send >sdk_token=mgst_... once on COM15 (115200 baud).' \
+            '5. Rollback to stock 1.0.0+g9fc4b306:' \
+            '     powershell -ExecutionPolicy Bypass -File .\rollback_watcher_com15.ps1 -StockDir .\stock-1.0.0 -Port COM15' \
+            > "$out/README_FLASH.txt"
+          ls -lh "$out"
+
+      - name: Upload Watcher Tofu firmware parts artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: watcher-tofu-firmware-parts
+          path: out/watcher-tofu-parts/
+          if-no-files-found: error
+          retention-days: 30

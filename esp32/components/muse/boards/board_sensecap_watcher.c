@@ -49,6 +49,7 @@
 #include "esp_rom_gpio.h"
 #include "esp_lv_adapter.h"
 #include "esp_sleep.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -245,11 +246,25 @@ static esp_err_t exp_write(uint8_t reg, uint16_t v)
     return i2c_master_transmit(s_exp, buf, sizeof(buf), 50);
 }
 
+static unsigned s_exp_fails;   /* consecutive expander read failures */
+
 static esp_err_t exp_read(uint16_t *v)
 {
     const uint8_t reg = EXP_REG_INPUT;
     uint8_t buf[2];
-    ESP_RETURN_ON_ERROR(i2c_master_transmit_receive(s_exp, &reg, 1, buf, sizeof(buf), 50), TAG, "expander read");
+    esp_err_t err = i2c_master_transmit_receive(s_exp, &reg, 1, buf, sizeof(buf), 50);
+    if (err != ESP_OK) {
+        /* A wedged I2C bus errors forever without tripping the TWDT. A minute
+         * of solid failures means the bus is wedged; reboot cleanly to recover. */
+        if (++s_exp_fails >= 1000) {
+            ESP_LOGE(TAG, "expander wedged: %u consecutive read failures — rebooting to recover",
+                     s_exp_fails);
+            vTaskDelay(pdMS_TO_TICKS(200));
+            esp_restart();
+        }
+        ESP_RETURN_ON_ERROR(err, TAG, "expander read");
+    }
+    s_exp_fails = 0;
     *v = buf[0] | buf[1] << 8;
     return ESP_OK;
 }

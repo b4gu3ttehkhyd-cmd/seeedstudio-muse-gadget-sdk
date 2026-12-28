@@ -244,6 +244,15 @@ bool muse_input_take_touch_tap(void)
 }
 
 static TaskHandle_t s_input;
+static atomic_bool s_call_toggle_req;
+
+void muse_input_toggle_call(void)
+{
+    atomic_store(&s_call_toggle_req, true);
+    if (s_input) {
+        xTaskNotifyGive(s_input);
+    }
+}
 
 /*
  * Link modes (mgcommands.h "Link modes"): a user's wake or touch
@@ -387,7 +396,8 @@ static void post(muse_ptt_t type, bool wake)
         muse_subs_talk_pause(true);   /* paused with the reply's audio: a tap brings them back, a turn drops them */
     }
 #endif
-    bool pending = type == MUSE_PTT_DOWN && muse_voice_ptt_enabled() && !muse_voice_in_call();
+    bool pending = (type == MUSE_PTT_START_CALL || (type == MUSE_PTT_DOWN && muse_voice_ptt_enabled()))
+                   && !muse_voice_in_call();
     if (pending) {
         uint32_t mark;
         do {
@@ -396,7 +406,10 @@ static void post(muse_ptt_t type, bool wake)
         ev.mark = mark;
         atomic_store(&s_call_pending, mark);   /* before the send, so the speaker button sees it */
     }
-    ESP_LOGI(TAG, "PTT %s%s", type == MUSE_PTT_DOWN ? "down" : type == MUSE_PTT_UP ? "up" : "end call",
+    ESP_LOGI(TAG, "PTT %s%s",
+             type == MUSE_PTT_DOWN ? "down" :
+             type == MUSE_PTT_UP ? "up" :
+             type == MUSE_PTT_START_CALL ? "start call" : "end call",
              wake ? " (waking)" : "");
     /* A connected musegadgets client hears a press, wherever the audio goes,
      * before the turn's audio (mgcommands.h, Push-to-talk: clients drop mic
@@ -1001,6 +1014,13 @@ static void watcher_buttons(unsigned ev)
         talk_button(MUSE_BTN_TALK_RELEASE);
     } else if (action == MUSE_WHEEL_SLEEP) {
         muse_review_close();
+#if CONFIG_MUSE_REALTIME_VOICE
+        if (muse_voice_in_call() || atomic_load(&s_call_pending)) {
+            muse_state_poke();
+            post(MUSE_PTT_END_CALL, false);
+            return;
+        }
+#endif
 #if CONFIG_MUSE_WATCHER_CAMERA
         sleep_pending = true;
         sleep_deadline = now + 350;
@@ -1701,6 +1721,17 @@ static void input_task(void *arg)
         if (touch & MUSE_BTN_TALK_PRESS) {
             s_down_seq = atomic_load(&s_touch_down_seq);
         }
+#if CONFIG_MUSE_REALTIME_VOICE
+        if (atomic_exchange(&s_call_toggle_req, false)) {
+            muse_state_poke();
+            set_asleep(false, "call button");
+            if (muse_voice_in_call() || atomic_load(&s_call_pending)) {
+                post(MUSE_PTT_END_CALL, false);
+            } else {
+                post(MUSE_PTT_START_CALL, false);
+            }
+        }
+#endif
 #if !CONFIG_MUSE_UI_FREEINK
         if (muse_board->poll_capacitive_touch) {
             unsigned pad = poll_capacitive_input();

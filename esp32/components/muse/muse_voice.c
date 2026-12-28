@@ -391,7 +391,7 @@ bool muse_voice_reply_holds_panel(void)
 bool muse_voice_ptt_call(void) { return muse_voice_in_call() && atomic_load(&s_ptt_call); }
 bool muse_voice_ptt_enabled(void)
 {
-#if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
+#if (CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY || CONFIG_MUSE_BOARD_SENSECAP_WATCHER) && CONFIG_MUSE_REALTIME_VOICE
     return !muse_settings_voice_notes();
 #else
     return false;
@@ -2087,7 +2087,11 @@ static void run_call(bool ptt, size_t waking_chunks)
             switch (ev) {
             case MUSE_VOICE_CALL_EV_READY:
                 c.live = true;
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+                muse_state_set_caption(ptt ? "Hold wheel to talk" : "Live call - tap to end");
+#else
                 muse_state_set_caption(ptt ? "Hold yellow to talk" : "In a call, press to hang up");
+#endif
                 break;
             case MUSE_VOICE_CALL_EV_HEARD:
                 caption_until = 0;
@@ -2756,6 +2760,23 @@ static void voice_task(void *arg)
             muse_state_poke();
             NOTE_REAL_EDGE(ev);
             /* Synthetic (wake word) edges carry no call epoch/mark. */
+#if CONFIG_MUSE_REALTIME_VOICE
+            if (ev.type == MUSE_PTT_START_CALL && ev.epoch == muse_input_call_epoch()) {
+                s_press_input_epoch = ev.epoch;
+                s_press_mark = ev.mark;
+                if (muse_voice_call_ready()) {
+                    muse_wifi_power(MUSE_WIFI_FULL);
+                    claim_audio(true);
+                    run_call(false, 0);
+                    pre_reset();
+                } else {
+                    muse_input_clear_call_pending(ev.mark);
+                    if (!muse_wifi_connected()) muse_wifi_apply();
+                    go_idle(not_ready_reason());
+                }
+                continue;
+            }
+#endif
             if (ev.type != MUSE_PTT_DOWN ||
                 (!ev_synthetic(&ev) && ev.epoch != muse_input_call_epoch())) {
                 muse_input_clear_call_pending(ev.mark);
