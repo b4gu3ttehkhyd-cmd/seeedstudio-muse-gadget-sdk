@@ -41,7 +41,8 @@
 typedef enum {
     MUSE_PTT_DOWN,
     MUSE_PTT_UP,
-    MUSE_PTT_END_CALL,   /* StopWatch speaker (blue) press in a call; never a talk-button release */
+    MUSE_PTT_END_CALL,   /* StopWatch speaker (blue) press or Charm hang-up in a call */
+    MUSE_PTT_START_CALL, /* Charm Call button: start a hands-free live voice call */
 } muse_ptt_t;
 
 typedef struct {
@@ -169,3 +170,6 @@ void muse_input_request_power_off(void);
 
 /* Ends any live call, says so on screen and restarts the chip (from the input task). */
 void muse_input_request_restart(void);
+
+/* From LVGL UI: start a hands-free live voice call when idle, or hang up when in a call. */
+void muse_input_toggle_call(void);

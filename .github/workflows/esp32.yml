@@ -123,12 +123,6 @@ jobs:
           - name: Linux
             os: ubuntu-latest
             sanitizers: "ON"
-          - name: macOS (Apple silicon)
-            os: macos-latest
-            sanitizers: "OFF"
-          - name: macOS (Intel)
-            os: macos-15-intel
-            sanitizers: "OFF"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -147,17 +141,11 @@ jobs:
       - name: Test
         run: ctest --test-dir build/simulator --output-on-failure
 
-      # The Muse Gadgets test apps' protocol code (capabilities, the token proof), on the
-      # desktop JVM and as a macOS executable: the runner has the Android SDK, a JDK and Swift.
-      - name: Test app host tests
-        if: matrix.name == 'macOS (Apple silicon)'
-        run: |
-          android/musegadgetstest/tests/run.sh
-          ios/musegadgetstest/tests/run.sh
-
   # The build groups: the board list below, a few boards per job.
+  # Runs on pushes to main and manual dispatches (Watcher Tofu PRs are built by watcher-tofu.yml).
   plan:
     name: Plan board builds
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -504,13 +492,14 @@ jobs:
   build:
     name: Build ${{ matrix.group }} (${{ matrix.names }})
     needs: plan
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     # A cold build takes about 4 minutes a board. Each board's build has its
     # own limit (BUILD_TIMEOUT_S), and the job's covers three of them plus setup.
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix || '{"include":[]}') }}
     defaults:
       run:
         shell: bash

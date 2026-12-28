@@ -22,6 +22,9 @@
 #include "muse_touch.h"
 #include "muse_turn_dot.h"
 #include "sdkconfig.h"
+#if CONFIG_MUSE_CHARM_UI
+#include "muse_charm_ui.h"
+#endif
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
 #include "mg_ble.h"
 #include "muse_local_press.h"   /* the update prompt's Confirm */
@@ -2035,6 +2038,26 @@ static void build_screen(void)
         }
     }
 
+#if CONFIG_MUSE_CHARM_UI
+    if (!s_small && !s_home) {
+        muse_charm_cfg_t charm = {
+            .face = face,
+            .width = s_w,
+            .height = s_h,
+            .round = muse_board->round,
+            .has_audio = muse_board->audio_init != NULL,
+            .on_volume_swipe = (muse_board->touch && muse_board->audio_init) ? on_volume_swipe : NULL,
+        };
+        muse_charm_ui_build(&charm);
+#if CONFIG_MUSE_UI_THEME
+        muse_charm_ui_apply_theme(muse_theme_mode() == MUSE_THEME_DARK);
+#endif
+        muse_state_show_presence(true);
+        muse_state_set_page(28, 3);
+        return;
+    }
+#endif
+
     if (s_home) {
         /* No progress ring or bar: the avatar shows the turn, and nothing at
          * the edge competes with the red mic ring. */
@@ -3198,7 +3221,7 @@ static void update_chrome(float now)
     bool joining = w.state == MUSE_WIFI_CONNECTING || w.state == MUSE_WIFI_FAILED;
     const char *wifi = w.state == MUSE_WIFI_CONNECTED ||
                        (joining && (muse_board->epaper || (int)(now * 2) % 2 == 0)) ? LV_SYMBOL_WIFI : "";
-    if (strcmp(wifi, lv_label_get_text(s_wifi_icon)) != 0) {
+    if (s_wifi_icon && strcmp(wifi, lv_label_get_text(s_wifi_icon)) != 0) {
         lv_label_set_text(s_wifi_icon, wifi);
     }
     if (s_mute_icon) {   /* speaker_volume 0, for as long as it lasts (the home has its own row) */
@@ -3256,7 +3279,7 @@ static void update_chrome(float now)
     b.state = link >= MG_LINK_SESSION ? MUSE_BLE_CONNECTED : MUSE_BLE_ADVERTISING;
 #endif
     const char *ble = b.state != MUSE_BLE_OFF ? LV_SYMBOL_BLUETOOTH : "";
-    if (strcmp(ble, lv_label_get_text(s_ble_icon)) != 0) {
+    if (s_ble_icon && strcmp(ble, lv_label_get_text(s_ble_icon)) != 0) {
         lv_label_set_text(s_ble_icon, ble);
         muse_theme_set_style_text_color(s_ble_icon, lv_color_hex(b.state == MUSE_BLE_CONNECTED ? COLOR_ACCENT : COLOR_DIM), 0);
     }
@@ -3265,7 +3288,7 @@ static void update_chrome(float now)
     /* Lit while the wake word is listening, dim while it's on but paused
      * (Muse talking, a button turn, the runner stopped). */
     int listen = !muse_wakeword_enabled() ? 0 : muse_wakeword_listening() ? 2 : 1;
-    if (listen != s_shown_listen) {
+    if (s_listen_icon && listen != s_shown_listen) {
         lv_obj_set_flag(s_listen_icon, LV_OBJ_FLAG_HIDDEN, listen == 0);
         color_mic(s_listen_icon, listen == 2 ? COLOR_ACCENT : COLOR_DIM);
         s_shown_listen = listen;
@@ -3299,7 +3322,7 @@ static void update_chrome(float now)
             shown = tail + 1;
         }
     }
-    if (strcmp(shown, lv_label_get_text(s_name_lbl)) != 0) {
+    if (s_name_lbl && strcmp(shown, lv_label_get_text(s_name_lbl)) != 0) {
         lv_label_set_text(s_name_lbl, shown);
     }
 
@@ -3560,7 +3583,7 @@ static void update_power(float now)
     } else {
         snprintf(buf, sizeof(buf), muse_lang_status("Battery %d%%"), p.battery_pct);
     }
-    if (strcmp(buf, lv_label_get_text(s_power_lbl)) != 0) {
+    if (s_power_lbl && strcmp(buf, lv_label_get_text(s_power_lbl)) != 0) {
         lv_obj_set_style_text_font(s_power_lbl, muse_lang_label_font(buf, &lv_font_unscii_8), 0);
         lv_label_set_text(s_power_lbl, buf);
     }
@@ -4066,6 +4089,11 @@ static void frame_tick_body(void)
         muse_pixel_set_background(muse_theme_background());
         s_cells_valid = false;
         if (s_canvas) lv_obj_invalidate(s_canvas);
+#if CONFIG_MUSE_CHARM_UI
+        if (!s_small && !s_home) {
+            muse_charm_ui_apply_theme(muse_theme_mode() == MUSE_THEME_DARK);
+        }
+#endif
     }
 #endif
     run_posted();   /* a bench press that reads LVGL's objects (muse_ui_run_in_lvgl) */
@@ -4173,6 +4201,38 @@ static void frame_tick_body(void)
     if (muse_voice_in_call() &&
         ((mode == MUSE_MODE_LISTENING) != (muse_voice_call_view() == MUSE_VOICE_VIEW_LISTENING))) level = 0;
     s_level += (level - s_level) * (level > s_level ? 0.6f : 0.2f);
+
+#if CONFIG_MUSE_CHARM_UI
+    if (!s_small && !s_home) {
+        MUSE_CAPTION_BSS static char charm_cap[MUSE_CAPTION_MAX];
+        muse_state_caption(charm_cap, sizeof(charm_cap), &s_caption_version);
+        const char *shown = charm_cap;
+        char rev_pos[24] = "";
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        static char charm_rev[MUSE_CAPTION_MAX];
+        static muse_review_view_t charm_rev_view;
+        bool rev_changed = false;
+        if (muse_review_frame(&charm_rev_view, charm_rev, sizeof(charm_rev), &rev_changed)) {
+            shown = charm_rev;
+            snprintf(rev_pos, sizeof(rev_pos), "%d / %d", charm_rev_view.page, charm_rev_view.pages);
+        }
+#endif
+        muse_wifi_status_t ws;
+        muse_wifi_status(&ws);
+        muse_ble_status_t bs;
+        muse_ble_status(&bs);
+        muse_hatch_status_t hs;
+        muse_hatch_status(&hs);
+        muse_power_t pw = muse_state_power();
+        muse_mode_t charm_mode = (mode == MUSE_MODE_SPEAKING && muse_voice_reply_waiting()) ? MUSE_MODE_IDLE : mode;
+        muse_charm_ui_tick(charm_mode, now, s_level, muse_state_happiness(),
+                           muse_voice_in_call(), muse_voice_call_view() == MUSE_VOICE_VIEW_WORKING,
+                           shown, rev_pos, ws.state == MUSE_WIFI_CONNECTED,
+                           pw.battery_pct, pw.usb, pw.charging, muse_settings_speaker_on(),
+                           hs.state != MUSE_HATCH_NOT_SET, bs.name);
+        return;
+    }
+#endif
 
     if (face_bg_up()) {
         /* The avatar face: no Pixel Muse to draw, so the turn shows

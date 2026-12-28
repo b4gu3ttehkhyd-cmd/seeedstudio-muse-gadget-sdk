@@ -51,6 +51,12 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#if CONFIG_SPIRAM && CONFIG_SPIRAM_XIP_FROM_PSRAM && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+#define FETCH_STACK_IN_PSRAM 1
+#include "freertos/idf_additions.h"
+#else
+#define FETCH_STACK_IN_PSRAM 0
+#endif
 // The P4's ROM has no TJpgDec; it decodes with the JPEG peripheral instead.
 #define JPEG_PERIPHERAL (CONFIG_SOC_JPEG_DECODE_SUPPORTED && !CONFIG_ESP_ROM_HAS_JPEG_DECODE)
 #if JPEG_PERIPHERAL
@@ -956,7 +962,8 @@ static bool vm_allocate_body(fetch_t *f, size_t stack, int width) {
 #endif
     if (draw_bytes < jpeg_bytes) draw_bytes = jpeg_bytes;
     size_t request_bytes = strlen(f->url) + VM_REQUEST_BYTES;
-    size_t keep = NOISE_TX_DMA_RESERVE_BYTES + stack + draw_bytes
+    size_t internal_stack = FETCH_STACK_IN_PSRAM ? 0 : stack;
+    size_t keep = NOISE_TX_DMA_RESERVE_BYTES + internal_stack + draw_bytes
                   + request_bytes + FETCH_RESERVE_BYTES;
     size_t available = internal_free();
     size_t dma_free = heap_caps_get_free_size(MALLOC_CAP_DMA);
@@ -978,7 +985,7 @@ static bool vm_allocate_body(fetch_t *f, size_t stack, int width) {
 
     // Recheck after the actual allocations, including their heap overhead.
     // A concurrent allocation may also have consumed the sampled headroom.
-    size_t block_need = stack > draw_bytes ? stack : draw_bytes;
+    size_t block_need = internal_stack > draw_bytes ? internal_stack : draw_bytes;
     if (block_need < request_bytes) block_need = request_bytes;
     return internal_free() >= keep
         && heap_caps_get_free_size(MALLOC_CAP_DMA) >= keep
@@ -1029,9 +1036,10 @@ static bool start(const char *target, bool vm, int row, int gray_levels,
     }
 
     size_t stack = vm ? FETCH_STACK_BYTES : FETCH_TLS_STACK;
-    size_t need = stack + FETCH_RESERVE_BYTES + FETCH_TLS_BYTES;
+    size_t internal_stack = FETCH_STACK_IN_PSRAM ? 0 : stack;
+    size_t need = internal_stack + FETCH_RESERVE_BYTES + FETCH_TLS_BYTES;
     size_t block = heap_caps_get_largest_free_block(BYTE_CAPS);
-    if (!vm && (internal_free() < need || block < stack || block < FETCH_TLS_BLOCK)) {
+    if (!vm && (internal_free() < need || block < internal_stack || block < FETCH_TLS_BLOCK)) {
         log_memory("image download refused");
         atomic_store(&s_busy, false);
         *code = "out_of_memory";
@@ -1061,7 +1069,13 @@ static bool start(const char *target, bool vm, int row, int gray_levels,
     f->user = user;
     f->width = width;
     f->height = height;
-    if (xTaskCreate(fetch_task, "image", stack, f, 4, NULL) != pdPASS) {
+#if FETCH_STACK_IN_PSRAM
+    BaseType_t started = xTaskCreateWithCaps(fetch_task, "image", stack, f, 4, NULL,
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+    BaseType_t started = xTaskCreate(fetch_task, "image", stack, f, 4, NULL);
+#endif
+    if (started != pdPASS) {
         free(f->body);
         free(f->url);
         free(f);

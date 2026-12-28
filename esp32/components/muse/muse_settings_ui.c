@@ -305,7 +305,7 @@ static int64_t s_token_bad_us;       /* when a device token the store refused wa
 static lv_obj_t *s_ble_sw, *s_ble_status;
 
 /* Sound page. */
-#if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
+#if (CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY || CONFIG_MUSE_BOARD_SENSECAP_WATCHER) && CONFIG_MUSE_REALTIME_VOICE
 static lv_obj_t *s_notes_sw;
 #endif
 static lv_obj_t *s_spk_mute;   /* the muted-speaker icon on the Speaker row while speaker_volume is 0 */
@@ -1850,7 +1850,7 @@ static void on_speaker_sw(lv_event_t *e)
     muse_settings_set_speaker_on(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
 
-#if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
+#if (CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY || CONFIG_MUSE_BOARD_SENSECAP_WATCHER) && CONFIG_MUSE_REALTIME_VOICE
 static void on_notes_sw(lv_event_t *e)
 {
     muse_settings_set_voice_notes(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
@@ -1950,9 +1950,13 @@ static void build_sound_page(lv_obj_t *tile)
     return;
 #endif
     s_sound = page(tile, "Sound", true, &list);
-#if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
+#if (CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY || CONFIG_MUSE_BOARD_SENSECAP_WATCHER) && CONFIG_MUSE_REALTIME_VOICE
     s_notes_sw = switch_row(list, "Voice notes", muse_settings_voice_notes(), on_notes_sw);
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    note(list, "Off: hold wheel to talk live, release to listen; tap Call or click wheel to end. On: hold wheel to send a text voice note. Applies to the next call.");
+#else
     note(list, "Off: hold yellow to talk live, release to listen; blue ends the call. On: hold yellow to send a voice note. Applies to the next call.");
+#endif
 #endif
     if (muse_board->audio_init) {
         s_spk_sw = switch_row(list, "Speaker", muse_settings_speaker_on(), on_speaker_sw);
@@ -2012,7 +2016,7 @@ static void build_sound_page(lv_obj_t *tile)
 
 static void tick_sound(void)
 {
-#if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
+#if (CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY || CONFIG_MUSE_BOARD_SENSECAP_WATCHER) && CONFIG_MUSE_REALTIME_VOICE
     lv_obj_set_state(s_notes_sw, LV_STATE_CHECKED, muse_settings_voice_notes());
 #endif
     bool on = muse_settings_speaker_on();   /* also toggled from the face, the phone and the console */

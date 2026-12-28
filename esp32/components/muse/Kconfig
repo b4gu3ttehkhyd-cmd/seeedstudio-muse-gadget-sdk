@@ -23,6 +23,26 @@ menu "Muse"
             Automatic uses an optional content-background hint and otherwise
             keeps the existing dark appearance. No avatar feature is needed.
 
+    config MUSE_CHARM_UI
+        bool "Charm-like pastel UI layout (round displays)"
+        depends on MUSE_ENABLED && !MUSE_UI_FREEINK
+        default n
+        help
+            Replaces the legacy black face with a character-first pastel layout
+            with soft state animations, translucent pill captions, quick Call
+            and Mute buttons, and clean top status pill.
+
+    config MUSE_TOFU_AVATAR
+        bool "Embedded animated Tofu anime avatar sprites"
+        depends on MUSE_CHARM_UI
+        default n
+        help
+            Renders the alpha-matted 20-frame animated Tofu sprite pack
+            (muse_tofu_sprites.c, ~392 KB in flash, decoded on demand into
+            one reusable PSRAM RGB565A8 buffer, 0 B internal RAM) with idle
+            blink, listening, thinking, lip-sync talking, wave, happy jump,
+            kiss, shy, and sleepy animations.
+
     config MUSE_AVATAR_SYNC
         bool "Sync the paired Muse avatar (experimental)"
         depends on MUSE_ENABLED && SPIRAM && !MUSE_UI_FREEINK
