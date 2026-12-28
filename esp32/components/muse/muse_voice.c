@@ -2178,7 +2178,7 @@ static void run_call(bool ptt, size_t waking_chunks)
 #if CONFIG_MUSE_VOICE_SOFTWARE_AEC
     /* Hands-free only (#382): the mic stays open while Muse talks; NULL (no
      * AEC, or it couldn't start): half-duplex, as without it. */
-    muse_aec_t *aec = ptt ? NULL : muse_aec_start();
+    muse_aec_t *aec = (ptt || !muse_settings_voice_barge()) ? NULL : muse_aec_start();   /* off: half-duplex, wheel still interrupts */
 #endif
     if (ptt) {
         muse_voice_call_start_ptt();

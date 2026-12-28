@@ -43,6 +43,7 @@ static const char *TAG = "muse_settings";
 static struct {
     uint8_t volume;
     uint8_t ding_volume;
+    bool voice_barge;   /* interrupt by talking: default OFF */
     bool speaker_on;
     uint8_t mic_gain;
     uint8_t brightness;
@@ -209,6 +210,7 @@ esp_err_t muse_settings_init(void)
 #endif
     load_u8("volume", &s.volume);
     load_u8("ding_vol", &s.ding_volume);
+    if (nvs_get_u8(s_nvs, "voice_barge", &b) == ESP_OK) s.voice_barge = b != 0;
     if (nvs_get_u8(s_nvs, "speaker", &b) == ESP_OK) {
         s.speaker_on = b;
     }
@@ -345,6 +347,8 @@ void muse_settings_set_ding_volume(int pct)
     s.ding_volume = clampi(pct, 0, 100);
     save_u8("ding_vol", s.ding_volume);
 }
+bool muse_settings_voice_barge(void) { return s.voice_barge; }
+void muse_settings_set_voice_barge(bool on) { s.voice_barge = on; save_u8("voice_barge", on ? 1 : 0); }
 bool muse_settings_speaker_on(void) { return s.speaker_on; }
 int muse_settings_mic_gain(void) { return s.mic_gain; }
 int muse_settings_brightness(void) { return s.brightness; }

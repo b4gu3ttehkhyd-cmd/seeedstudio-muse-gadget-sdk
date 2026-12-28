@@ -307,6 +307,7 @@ static lv_obj_t *s_ble_sw, *s_ble_status;
 /* Sound page. */
 #if (CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY || CONFIG_MUSE_BOARD_SENSECAP_WATCHER) && CONFIG_MUSE_REALTIME_VOICE
 static lv_obj_t *s_notes_sw;
+static lv_obj_t *s_barge_sw;
 #endif
 static lv_obj_t *s_spk_mute;   /* the muted-speaker icon on the Speaker row while speaker_volume is 0 */
 static lv_obj_t *s_spk_sw, *s_vol_val, *s_vol_sl, *s_ding_val, *s_ding_sl, *s_gain_val, *s_gain_sl, *s_bright_val, *s_bright_sl, *s_mic_bar, *s_mic_val;
@@ -1855,6 +1856,11 @@ static void on_notes_sw(lv_event_t *e)
 {
     muse_settings_set_voice_notes(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
+
+static void on_barge_sw(lv_event_t *e)
+{
+    muse_settings_set_voice_barge(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
 #endif
 
 #if CONFIG_MUSE_WAKEWORD_ENABLE
@@ -1962,6 +1968,8 @@ static void build_sound_page(lv_obj_t *tile)
     s_sound = page(tile, "Sound", true, &list);
 #if (CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY || CONFIG_MUSE_BOARD_SENSECAP_WATCHER) && CONFIG_MUSE_REALTIME_VOICE
     s_notes_sw = switch_row(list, "Voice notes", muse_settings_voice_notes(), on_notes_sw);
+    s_barge_sw = switch_row(list, "Interrupt by talking", muse_settings_voice_barge(), on_barge_sw);
+    note(list, "Off: Muse won't hear other people while speaking; press the wheel to interrupt. On: talking interrupts her.");
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
     note(list, "Hold the wheel to talk, release to hear Muse reply. Tap Call for a hands-free live call, tap Call again to end it. Press the wheel while Muse speaks to interrupt.");
 #else
