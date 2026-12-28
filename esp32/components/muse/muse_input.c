@@ -279,11 +279,9 @@ static void link_talk_press(void)
     link_user("key");
 }
 
-#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
-#define USER_KEYS_WHEEL (MUSE_BTN_REVIEW_PREV | MUSE_BTN_REVIEW_NEXT)   /* the wheel's turns, a user's too */
-#else
+/* Rolling the wheel is never a wake (press-only wake, Jeffrey): it does not
+ * count as user activity for link modes either. The wheel push does. */
 #define USER_KEYS_WHEEL 0
-#endif
 #define USER_KEYS (MUSE_BTN_TALK_PRESS | MUSE_BTN_AUX_PRESS | MUSE_BTN_POWER_PRESS | MUSE_BTN_SPEAKER_PRESS | \
                    MUSE_BTN_UP | MUSE_BTN_DOWN | MUSE_BTN_LEFT | MUSE_BTN_RIGHT | MUSE_BTN_ENTER | MUSE_BTN_ESCAPE | \
                    USER_KEYS_WHEEL)
@@ -1015,9 +1013,19 @@ static void watcher_buttons(unsigned ev)
     } else if (action == MUSE_WHEEL_SLEEP) {
         muse_review_close();
 #if CONFIG_MUSE_REALTIME_VOICE
-        if (muse_voice_in_call() || atomic_load(&s_call_pending)) {
+        if (muse_voice_in_call()) {
+            /* Wheel click in a live call interrupts Muse's speech; it never
+             * ends the call (Phase 2 -- ending is the Call pill only). The
+             * voice task takes the DOWN as the interrupt; the UP is ignored
+             * in a hands-free call. */
             muse_state_poke();
-            post(MUSE_PTT_END_CALL, false);
+            post(MUSE_PTT_DOWN, false);
+            post(MUSE_PTT_UP, false);
+            return;
+        }
+        if (atomic_load(&s_call_pending)) {
+            muse_state_poke();
+            post(MUSE_PTT_END_CALL, false);   /* a call still starting: cancel it */
             return;
         }
 #endif
@@ -1028,14 +1036,32 @@ static void watcher_buttons(unsigned ev)
         set_asleep(true, "wheel click");
 #endif
     }
-    if ((ev & (MUSE_BTN_REVIEW_PREV | MUSE_BTN_REVIEW_NEXT)) && !wheel.down) {
+    if ((ev & (MUSE_BTN_REVIEW_PREV | MUSE_BTN_REVIEW_NEXT)) && !wheel.down
+        && !muse_state_asleep()) {
+        /* Press-only wake: rolling never lights a dark screen (the board
+         * also disarms the wheel lines while paused). Awake, a roll scrolls
+         * content -- the reading page up (history/notes/latest/gallery),
+         * else the face's caption/reply review. It never changes tileview
+         * pages; swiping does that. */
 #if CONFIG_MUSE_WATCHER_CAMERA
         sleep_pending = false;
 #endif
-        set_asleep(false, "wheel review");
         muse_state_poke();
-        if (muse_review_step(ev & MUSE_BTN_REVIEW_NEXT ? 1 : -1)) {
-            ESP_LOGI(TAG, "wheel: reviewing reply");
+        int dir = ev & MUSE_BTN_REVIEW_NEXT ? 1 : -1;
+#if CONFIG_MUSE_LATEST_REPLY
+        if (muse_latest_reply_wheel_scroll(dir)) {
+#else
+        if (false) {
+#endif
+            ESP_LOGI(TAG, "wheel: scroll reading page %+d", dir);
+        } else if (muse_review_step(dir)) {
+            char page[96];
+            int at = 0, pages = 0;
+            if (muse_review_page(page, sizeof(page), &at, &pages)) {
+                ESP_LOGI(TAG, "wheel: reply page %d/%d", at, pages);
+            } else {
+                ESP_LOGI(TAG, "wheel: reviewing reply");
+            }
         } else if (muse_state_mode(NULL) == MUSE_MODE_IDLE) {
             muse_state_set_caption("No reply yet");   /* not over an error or a turn's caption */
         }
@@ -1725,9 +1751,33 @@ static void input_task(void *arg)
         if (atomic_exchange(&s_call_toggle_req, false)) {
             muse_state_poke();
             set_asleep(false, "call button");
-            if (muse_voice_in_call() || atomic_load(&s_call_pending)) {
-                post(MUSE_PTT_END_CALL, false);
+            /* A queued START_CALL is not a call yet: the voice task may
+             * still be finishing a push-to-talk reply, so the pill looks
+             * dead for a while. Treating that pending mark as "in call"
+             * made the next tap post END_CALL and cancel the very call
+             * Jeffrey asked for -- after PTT the pill then seemed locked
+             * until a screen off/on. Only a live call hangs up here; a
+             * re-tap while pending is a no-op (the queued START stands).
+             * A pending mark older than 30 s with no call is stale (the
+             * voice task dropped it without clearing): clear it so the
+             * pill can never stay locked. */
+            static int64_t pending_since_us;
+            if (atomic_load(&s_call_pending) && !muse_voice_in_call()) {
+                if (!pending_since_us) pending_since_us = esp_timer_get_time();
+                if (esp_timer_get_time() - pending_since_us > 30 * 1000000LL) {
+                    ESP_LOGW(TAG, "call button: clearing stale pending-call mark");
+                    atomic_store(&s_call_pending, 0);
+                    pending_since_us = 0;
+                }
             } else {
+                pending_since_us = 0;
+            }
+            if (muse_voice_in_call()) {
+                post(MUSE_PTT_END_CALL, false);
+            } else if (atomic_load(&s_call_pending)) {
+                ESP_LOGI(TAG, "call button: start already queued, keeping it");
+            } else {
+                pending_since_us = esp_timer_get_time();
                 post(MUSE_PTT_START_CALL, false);
             }
         }

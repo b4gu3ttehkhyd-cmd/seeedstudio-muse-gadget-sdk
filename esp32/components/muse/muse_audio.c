@@ -241,9 +241,13 @@ static void speech_chain_init(void)
         memset(s_chain, 0, sizeof(*s_chain));
     }
     bool on;
-    muse_spk_dsp_config(NULL, &on, NULL);
-    ESP_LOGI(TAG, "speaker speech chain %s%s", on ? "on" : "off (>spk.dsp)",
-             s_chain ? "" : " (no memory: the device's sounds unchained)");
+    muse_spk_dsp_cfg_t cfg;
+    muse_spk_dsp_config(&cfg, &on, NULL);
+    ESP_LOGI(TAG, "speaker speech chain %s%s (hpf %.0f Hz, thr %.0f dB, %.0f:1, makeup +%.0f dB, ceil %.0f dBFS)",
+             on ? "on" : "off (>spk.dsp)",
+             s_chain ? "" : " (no memory: the device's sounds unchained)",
+             (double)cfg.hpf_hz, (double)cfg.thr_db, (double)cfg.ratio,
+             (double)cfg.makeup_db, (double)cfg.ceil_db);
 }
 
 static esp_err_t read_input(size_t frames)
@@ -716,6 +720,18 @@ float muse_audio_level(const int16_t *mono, size_t frames)
     return l < 0 ? 0 : (l > 1 ? 1 : l);
 }
 
+/* The ding's own level (Settings > Sound > Ding volume): the chirp and the
+ * reply notify are scaled by it and written past the speech chain
+ * (muse_audio_write_chained), never through it. Through the chain they got
+ * its makeup gain (+16 dB on the Watcher) and limiter ceiling, so a soft
+ * cue came out as loud as speech; scaling ahead of the chain would not
+ * help either, as its compressor would lift a quiet ding back up. The
+ * voice keeps the chain and the codec (voice) volume untouched. */
+static float ding_scale(void)
+{
+    return muse_settings_ding_volume() / 100.0f;
+}
+
 void muse_audio_chirp(int rising)
 {
 #if CONFIG_MUSE_BOARD_WXM_WG1200
@@ -728,6 +744,7 @@ void muse_audio_chirp(int rising)
     float f0 = rising ? 620.0f : 980.0f;
     float f1 = rising ? 1180.0f : 560.0f;
     float phase = 0;
+    const float scale = ding_scale();   /* once, not per sample */
     for (int i = 0; i < N; i++) {
         float x = (float)i / N;
         float f = f0 + (f1 - f0) * x;
@@ -735,10 +752,9 @@ void muse_audio_chirp(int rising)
         float env = (x < 0.1f ? x / 0.1f : 1.0f) * (1.0f - x) * (1.0f - x);
         /* A touch of the 3rd harmonic for a soft 8-bit flavour. */
         float s = sinf(phase) + 0.3f * sinf(3.0f * phase);
-        buf[i] = (int16_t)(s * env * 7000.0f);
+        buf[i] = (int16_t)(s * env * 7000.0f * scale);
     }
-    muse_audio_write(buf, N);
-    muse_audio_write_end();
+    muse_audio_write_chained(buf, N);
 }
 
 #if CONFIG_MUSE_REPLY_NOTIFY
@@ -749,6 +765,7 @@ void muse_audio_notify(void)
     enum { MS = 110, N = MUSE_AUDIO_RATE * MS / 1000 };
     static int16_t buf[N];
     static const float NOTES[] = { 1318.5f, 1760.0f };
+    const float scale = ding_scale();   /* once, not per sample */
     for (size_t k = 0; k < sizeof(NOTES) / sizeof(NOTES[0]); k++) {
         float phase = 0;
         for (int i = 0; i < N; i++) {
@@ -756,9 +773,9 @@ void muse_audio_notify(void)
             phase += 2.0f * (float)M_PI * NOTES[k] / MUSE_AUDIO_RATE;
             float env = (x < 0.05f ? x / 0.05f : 1.0f) * expf(-4.0f * x);
             float v = sinf(phase) + 0.25f * sinf(2.0f * phase);
-            buf[i] = (int16_t)(v * env * 6000.0f);
+            buf[i] = (int16_t)(v * env * 6000.0f * scale);
         }
-        muse_audio_write(buf, N);
+        muse_audio_write_chained(buf, N);
     }
 }
 #endif

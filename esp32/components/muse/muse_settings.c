@@ -42,6 +42,7 @@ static const char *TAG = "muse_settings";
 
 static struct {
     uint8_t volume;
+    uint8_t ding_volume;
     bool speaker_on;
     uint8_t mic_gain;
     uint8_t brightness;
@@ -60,6 +61,7 @@ static struct {
     char token[MUSE_TOKEN_MAX + 1];
 } s = {
     .volume = CONFIG_MUSE_DEFAULT_VOLUME,
+    .ding_volume = MUSE_DING_VOLUME_DEFAULT,
     .speaker_on = true,
     .mic_gain = MUSE_MIC_GAIN_TUNED,
     .brightness = 100,
@@ -75,6 +77,7 @@ static struct {
 static SemaphoreHandle_t s_lock;
 /* StopWatch samples this at the next press, never during an active call. */
 static atomic_bool s_voice_notes;
+static atomic_bool s_voice_barge;   /* default off: interrupt-by-talking is opt-in */
 #if CONFIG_MUSE_MOTION_GESTURES
 static atomic_bool s_lift_wake, s_face_down_quiet;
 #endif
@@ -206,6 +209,7 @@ esp_err_t muse_settings_init(void)
     atomic_store(&s_avatar_source, b == MUSE_AVATAR_PERSONAL ? b : MUSE_AVATAR_BUILTIN);
 #endif
     load_u8("volume", &s.volume);
+    load_u8("ding_vol", &s.ding_volume);
     if (nvs_get_u8(s_nvs, "speaker", &b) == ESP_OK) {
         s.speaker_on = b;
     }
@@ -215,6 +219,9 @@ esp_err_t muse_settings_init(void)
         atomic_store(&s_voice_notes, b != 0);
     }
 #endif
+    if (nvs_get_u8(s_nvs, "voice_barge", &b) == ESP_OK) {
+        atomic_store(&s_voice_barge, b != 0);
+    }
     load_u8("bright", &s.brightness);
     nvs_get_u16(s_nvs, "sleep_s", &s.sleep_s);
     if (nvs_get_u8(s_nvs, "sleep_chg", &b) == ESP_OK) {
@@ -258,6 +265,7 @@ esp_err_t muse_settings_init(void)
     s.token[MUSE_TOKEN_MAX] = '\0';
 
     s.volume = clampi(s.volume, 0, 100);
+    s.ding_volume = clampi(s.ding_volume, 0, 100);
     s.mic_gain = clampi(s.mic_gain, 0, MUSE_MIC_GAIN_MAX);
     s.brightness = clampi(s.brightness, 10, 100);
     ESP_LOGI(TAG, "vol %d%s, mic %d dB, bright %d, sleep %ds, wifi %s (%s), ble %s, muse %s",
@@ -335,6 +343,14 @@ static void token_changed(bool stored)
 }
 
 int muse_settings_volume(void) { return s.volume; }
+int muse_settings_ding_volume(void) { return s.ding_volume; }
+
+void muse_settings_set_ding_volume(int pct)
+{
+    s.ding_volume = clampi(pct, 0, 100);
+    save_u8("ding_vol", s.ding_volume);
+    notify(MUSE_SETTING_DING_VOLUME);
+}
 bool muse_settings_speaker_on(void) { return s.speaker_on; }
 int muse_settings_mic_gain(void) { return s.mic_gain; }
 int muse_settings_brightness(void) { return s.brightness; }
@@ -396,6 +412,15 @@ void muse_settings_set_voice_notes(bool on)
     atomic_store(&s_voice_notes, on);
     save_u8("voice_notes", on);
     notify(MUSE_SETTING_VOICE_NOTES);
+}
+
+bool muse_settings_voice_barge_in(void) { return atomic_load(&s_voice_barge); }
+
+void muse_settings_set_voice_barge_in(bool on)
+{
+    atomic_store(&s_voice_barge, on);
+    save_u8("voice_barge", on);
+    notify(MUSE_SETTING_VOICE_BARGE);
 }
 
 #if CONFIG_MUSE_APP_VIEW

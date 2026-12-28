@@ -5,12 +5,19 @@
 # Load after sdkconfig.defaults;devices/sdkconfig.muse;devices/sdkconfig.muse-sensecap-watcher.
 # Preserves partitions_muse.csv (NVS at 0x11000 untouched during paced COM15 flashes).
 
-# Spoken replies via Muse's free realtime voice (/voice/realtime, no external TTS API key).
-# Wheel-hold runs spoken PTT live calls (Settings > Sound > Voice notes toggles back to silent notes),
-# and the Charm UI Call pill starts/ends hands-free live voice calls.
+# Wheel-hold records a voice note and sends it only on release; its reply is
+# voice-modality and spoken on the charm via /api/voice/tts-stream. The Charm
+# UI Call pill alone starts/ends hands-free live voice calls (/voice/realtime).
 CONFIG_MUSE_REALTIME_VOICE=y
 CONFIG_MUSE_REALTIME_VOICE_APP_ID="hatch-web"
 CONFIG_MUSE_VOICE_SOFTWARE_AEC=n
+# Only Jeffrey ends a live call (Call pill, or telling Tofu to end it): the
+# firmware idle/max limits must not hang up while he pauses to think or
+# after Tofu finishes speaking. 6 h quiet / 12 h total is effectively
+# never for a call he started. (The server may still enforce its own
+# shorter idle/endpointing limit; that is not firmware-controlled.)
+CONFIG_MUSE_REALTIME_VOICE_IDLE_S=21600
+CONFIG_MUSE_REALTIME_VOICE_MAX_S=43200
 
 # Himax WiseEye2 camera: exposes camera.capture, wheel double-click preview, and opt-in photo notes.
 CONFIG_MUSE_WATCHER_CAMERA=y

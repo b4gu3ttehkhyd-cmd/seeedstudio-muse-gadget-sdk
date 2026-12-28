@@ -307,9 +307,12 @@ static lv_obj_t *s_ble_sw, *s_ble_status;
 /* Sound page. */
 #if (CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY || CONFIG_MUSE_BOARD_SENSECAP_WATCHER) && CONFIG_MUSE_REALTIME_VOICE
 static lv_obj_t *s_notes_sw;
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+static lv_obj_t *s_barge_sw;
+#endif
 #endif
 static lv_obj_t *s_spk_mute;   /* the muted-speaker icon on the Speaker row while speaker_volume is 0 */
-static lv_obj_t *s_spk_sw, *s_vol_val, *s_vol_sl, *s_gain_val, *s_gain_sl, *s_bright_val, *s_bright_sl, *s_mic_bar, *s_mic_val;
+static lv_obj_t *s_spk_sw, *s_vol_val, *s_vol_sl, *s_ding_val, *s_ding_sl, *s_gain_val, *s_gain_sl, *s_bright_val, *s_bright_sl, *s_mic_bar, *s_mic_val;
 static lv_obj_t *s_text_val, *s_text_sl;
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 static lv_obj_t *s_wake_sw;
@@ -1855,6 +1858,12 @@ static void on_notes_sw(lv_event_t *e)
 {
     muse_settings_set_voice_notes(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+static void on_barge_sw(lv_event_t *e)
+{
+    muse_settings_set_voice_barge_in(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
+#endif
 #endif
 
 #if CONFIG_MUSE_WAKEWORD_ENABLE
@@ -1882,6 +1891,16 @@ static void on_volume(lv_event_t *e)
         muse_voice_request_chirp();
     } else {
         muse_audio_set_volume(v);
+    }
+}
+
+static void on_ding_volume(lv_event_t *e)
+{
+    int v = lv_slider_get_value(s_ding_sl);
+    set_val(s_ding_val, "%d%%", v);
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+        muse_settings_set_ding_volume(v);
+        muse_voice_request_chirp();   /* hear the new ding level */
     }
 }
 
@@ -1953,7 +1972,9 @@ static void build_sound_page(lv_obj_t *tile)
 #if (CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY || CONFIG_MUSE_BOARD_SENSECAP_WATCHER) && CONFIG_MUSE_REALTIME_VOICE
     s_notes_sw = switch_row(list, "Voice notes", muse_settings_voice_notes(), on_notes_sw);
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
-    note(list, "Off: hold wheel to talk live, release to listen; tap Call or click wheel to end. On: hold wheel to send a text voice note. Applies to the next call.");
+    note(list, "Hold the wheel to record a voice note; release to send it. Tap Call for a hands-free live call, tap Call again to end it. Press the wheel while Muse speaks to interrupt.");
+    s_barge_sw = switch_row(list, "Interrupt by talking", muse_settings_voice_barge_in(), on_barge_sw);
+    note(list, "Off (default): only pressing the wheel interrupts Muse in a live call, so other people cannot. On: talking loudly close to the Charm also interrupts her.");
 #else
     note(list, "Off: hold yellow to talk live, release to listen; blue ends the call. On: hold yellow to send a voice note. Applies to the next call.");
 #endif
@@ -1978,7 +1999,9 @@ static void build_sound_page(lv_obj_t *tile)
         lv_obj_move_to_index(s_spk_mute, lv_obj_get_index(s_spk_sw));
         lv_obj_set_flag(s_spk_mute, LV_OBJ_FLAG_HIDDEN,
                         !muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume()));
-        s_vol_sl = slider(list, "Volume", 0, 100, muse_settings_volume(), &s_vol_val, on_volume);
+        s_vol_sl = slider(list, "Voice volume", 0, 100, muse_settings_volume(), &s_vol_val, on_volume);
+        s_ding_sl = slider(list, "Ding volume", 0, 100, muse_settings_ding_volume(), &s_ding_val, on_ding_volume);
+        note(list, "Voice volume is how loud Muse speaks. Ding volume is the push-to-talk and reply ding only, under the voice.");
     }
     s_gain_sl = slider(list, "Mic gain", 0, MUSE_MIC_GAIN_MAX / 3, muse_settings_mic_gain() / 3, &s_gain_val, on_gain);
 
@@ -2011,6 +2034,7 @@ static void build_sound_page(lv_obj_t *tile)
     note(list, "Holding the talk button also takes a photo, which goes to Muse with your voice note.");
 #endif
     if (s_vol_val) set_val(s_vol_val, "%d%%", muse_settings_volume());
+    if (s_ding_val) set_val(s_ding_val, "%d%%", muse_settings_ding_volume());
     set_val(s_gain_val, "%d dB", muse_settings_mic_gain() / 3 * 3);
 }
 
@@ -2018,6 +2042,9 @@ static void tick_sound(void)
 {
 #if (CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY || CONFIG_MUSE_BOARD_SENSECAP_WATCHER) && CONFIG_MUSE_REALTIME_VOICE
     lv_obj_set_state(s_notes_sw, LV_STATE_CHECKED, muse_settings_voice_notes());
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    if (s_barge_sw) lv_obj_set_state(s_barge_sw, LV_STATE_CHECKED, muse_settings_voice_barge_in());
+#endif
 #endif
     bool on = muse_settings_speaker_on();   /* also toggled from the face, the phone and the console */
     if (s_spk_sw && on != lv_obj_has_state(s_spk_sw, LV_STATE_CHECKED)) {
@@ -2042,6 +2069,11 @@ static void tick_sound(void)
         lv_slider_get_value(s_vol_sl) != muse_settings_volume()) {
         lv_slider_set_value(s_vol_sl, muse_settings_volume(), LV_ANIM_OFF);
         set_val(s_vol_val, "%d%%", muse_settings_volume());
+    }
+    if (s_ding_sl && !lv_obj_has_state(s_ding_sl, LV_STATE_PRESSED) &&
+        lv_slider_get_value(s_ding_sl) != muse_settings_ding_volume()) {
+        lv_slider_set_value(s_ding_sl, muse_settings_ding_volume(), LV_ANIM_OFF);
+        set_val(s_ding_val, "%d%%", muse_settings_ding_volume());
     }
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     return;

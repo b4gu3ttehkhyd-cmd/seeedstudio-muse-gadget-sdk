@@ -441,6 +441,19 @@ class StopWatchPTT(unittest.TestCase):
         for board, realtime in ((1, 1), (0, 1)):
             self.run_case('settings', 3, board=board, realtime=realtime)
 
+    def test_ding_volume_default_persists_and_clamps(self):
+        # Settings > Sound > Ding volume: fresh NVS boots at the lower ding
+        # default with the voice volume untouched, a choice persists across
+        # a reboot, and out-of-range values clamp (muse_settings.c).
+        for board, realtime in ((1, 1), (0, 1)):
+            self.run_case('settings', 4, board=board, realtime=realtime)
+
+    def test_voice_barge_in_default_off_persists(self):
+        # Settings > Sound > Interrupt by talking: fresh NVS boots off
+        # (wheel press still interrupts), a choice persists (muse_settings.c).
+        for board, realtime in ((1, 1), (0, 1)):
+            self.run_case('settings', 5, board=board, realtime=realtime)
+
     def test_legacy_aux_sleep_wake_double_and_long_press(self):
         for scenario in (1, 2, 3):
             self.run_case('input', scenario)

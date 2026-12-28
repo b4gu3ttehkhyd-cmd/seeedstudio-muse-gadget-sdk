@@ -101,6 +101,12 @@ bool muse_clock_24h(void) { return s.clock_24h; }
 
 /* ---- settings kept in RAM ---- */
 int muse_settings_volume(void) { return s.volume; }
+static int s_ding_volume = MUSE_DING_VOLUME_DEFAULT;
+int muse_settings_ding_volume(void) { return s_ding_volume; }
+void muse_settings_set_ding_volume(int pct) { s_ding_volume = pct < 0 ? 0 : pct > 100 ? 100 : pct; sim_stubs_settings_writes++; }
+static bool s_voice_barge;   /* default off, as on the gadget */
+bool muse_settings_voice_barge_in(void) { return s_voice_barge; }
+void muse_settings_set_voice_barge_in(bool on) { s_voice_barge = on; sim_stubs_settings_writes++; }
 /* Who changed the speaker, as muse_settings.c counts it (none for the
  * scenario's volume= / speaker=, which stand for a boot's restore). */
 static uint32_t s_vol_changes;

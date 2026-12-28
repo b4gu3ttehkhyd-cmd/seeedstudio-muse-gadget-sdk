@@ -27,6 +27,47 @@ class TestTofuWatcherPhase1(unittest.TestCase):
         ):
             self.assertIn(expected, overlay)
 
+    def test_ptt_reply_spoken_and_call_not_auto_ended(self) -> None:
+        overlay = (ESP32_DIR / "devices" / "sdkconfig.muse-sensecap-watcher-tofu").read_text(encoding="utf-8")
+        # Only the user ends a live call: no firmware idle/max hang-up.
+        self.assertIn("CONFIG_MUSE_REALTIME_VOICE_IDLE_S=21600", overlay)
+        self.assertIn("CONFIG_MUSE_REALTIME_VOICE_MAX_S=43200", overlay)
+        muse = ESP32_DIR / "components" / "muse"
+        priv = (muse / "muse_chat_priv.h").read_text(encoding="utf-8")
+        # Wheel-hold voice notes ask for a voice-modality reply on Watcher.
+        self.assertIn('#define MUSE_NOTE_MODALITY "voice"', priv)
+        session = (muse / "muse_chat_session.cpp").read_text(encoding="utf-8")
+        self.assertIn('legacy ? "/voice/tts-stream" : "/api/voice/tts-stream"', session)
+        self.assertIn('"%s?message_id="', session)
+        self.assertIn("open_tts(i, false)", session)
+        voice = (muse / "muse_voice.c").read_text(encoding="utf-8")
+        # Wheel + voice barge-in share the interrupt; no timer unmute.
+        self.assertIn('call_interrupt(c, "wheel press")', voice)
+        self.assertIn('call_interrupt(&c, "voice")', voice)
+        # Voice barge-in is opt-in (default off, NVS "voice_barge"); the
+        # wheel-press interrupt above is always on.
+        self.assertIn("muse_settings_voice_barge_in()", voice)
+        settings = (muse / "muse_settings.c").read_text(encoding="utf-8")
+        self.assertIn('"voice_barge"', settings)
+        ui = (muse / "muse_settings_ui.c").read_text(encoding="utf-8")
+        self.assertIn('"Interrupt by talking"', ui)
+        # Silence gate: a held-but-silent note is discarded locally, never
+        # sent (no hallucinated "thank you"); quiet speech still sends.
+        self.assertIn("#define NOTE_SILENCE_PEAK_DB (-44.0f)", voice)
+        self.assertIn("#define NOTE_SILENCE_RMS_DB (-56.0f)", voice)
+        self.assertIn('too_short("Didn\'t hear anything")', voice)
+        self.assertIn("silence gate: held peak", voice)
+        # History: live-call user turns appended + paired with the reply,
+        # and replies stored even if the review copy cannot allocate.
+        self.assertIn("call_user_add(text)", voice)
+        self.assertIn("muse_history_add_user(s_call_turn, s_call_user)", voice)
+        review = (muse / "muse_review.c").read_text(encoding="utf-8")
+        self.assertLess(review.index("hist_reply_locked(turn, text);"),
+                        review.index("s_text = heap_caps_malloc"))
+        latest = (muse / "muse_latest_reply.c").read_text(encoding="utf-8")
+        self.assertIn("lv_obj_scroll_to_y(s_history_scroll, 0, LV_ANIM_OFF)", latest)
+        self.assertNotIn("now - c.mute_at_us > 1500000", voice)
+
     def test_tofu_sprites_generated_and_valid(self) -> None:
         c_file = ESP32_DIR / "components" / "muse" / "muse_tofu_sprites.c"
         h_file = ESP32_DIR / "components" / "muse" / "muse_tofu_sprites.h"

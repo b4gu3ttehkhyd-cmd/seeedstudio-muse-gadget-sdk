@@ -119,9 +119,17 @@ static inline size_t muse_chat_node_field(char *out, size_t cap, const char *nod
 #define MUSE_CHAT_SPOKEN_DEVICE "mcu-wearable"
 
 /* A voice note is a POST /chat/stream body: the head (muse_note_head:
- * {"node_id":..., then NOTE_FIELDS), a base64 WAV, NOTE_TAIL. */
+ * {"node_id":..., then NOTE_FIELDS), a base64 WAV, NOTE_TAIL. The Watcher
+ * asks for a voice-modality reply so start_tts can fetch its speech from
+ * /api/voice/tts-stream and play it on the charm; other boards keep the
+ * text reply they pace silently. */
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+#define MUSE_NOTE_MODALITY "voice"
+#else
+#define MUSE_NOTE_MODALITY "text"
+#endif
 #define MUSE_NOTE_FIELDS \
-    "\"message\":\"\",\"output_modality\":\"text\",\"device\":\"" MUSE_CHAT_SPOKEN_DEVICE "\"," \
+    "\"message\":\"\",\"output_modality\":\"" MUSE_NOTE_MODALITY "\",\"device\":\"" MUSE_CHAT_SPOKEN_DEVICE "\"," \
     "\"items\":[{\"type\":\"file\"," \
     "\"mime_type\":\"audio/wav\",\"filename\":\"voice_note.wav\",\"data_base64\":\""
 #define MUSE_HATCH_NOTE_TAIL "\"}]}"
