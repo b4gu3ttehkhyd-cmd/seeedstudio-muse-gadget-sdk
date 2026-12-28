@@ -26,8 +26,10 @@
  *   2. POST /chat/stream with the transcript. The reply arrives as events on
  *      the connection's long-lived POST /chat/subscribe stream: one or more
  *      assistant messages, each delta.message_start / text_append / message_done.
- *   3. Each finished message is shown at reading pace (see start_tts to
- *      speak it with a TTS API of your own; Muse doesn't speak gadget replies).
+ *   3. Each finished message is shown at reading pace. On the SenseCAP
+ *      Watcher the turn asks for a voice-modality reply and start_tts
+ *      fetches its speech from /api/voice/tts-stream to play on the charm,
+ *      falling back to the silent pace if no speech arrives.
  * A turn has no explicit end event; it settles once every
  * message is done and nothing has arrived for a few seconds.
  *
@@ -183,14 +185,14 @@ enum cmd_type_t : uint8_t {
 #endif
     CMD_TEXT_CANCEL, CMD_WAKE, CMD_INCOMING, CMD_OPTION,
 #if CONFIG_MUSE_PHOTO_NOTES
-    CMD_PHOTO,
+    CMD_PHOTO, CMD_GALLERY_PHOTO,
 #endif
 };
 
 struct cmd_t {
     cmd_type_t type;
     uint32_t gen;
-    char *text;              /* CMD_TEXT: malloc'd, freed by the session task; CMD_PHOTO: its base64 */
+    char *text;              /* CMD_TEXT: malloc'd, freed by the session task; CMD_PHOTO/CMD_GALLERY_PHOTO: base64 */
 #if CONFIG_MUSE_PHOTO_NOTES
     size_t len = 0;          /* CMD_PHOTO: the base64's length */
 #endif
@@ -331,6 +333,7 @@ struct turn_t {
     /* TTS */
     int tts_msg;             /* message being fetched (or shown, speaker off), or -1 */
     bool silent;             /* speaker off: tts_msg is paced by silence, not fetched */
+    bool tts_legacy;         /* the TTS fetch already retried the legacy path */
     uint8_t *mp3;            /* MP3_BUF */
     size_t mp3_len;
     bool mp3_ended;
@@ -1788,7 +1791,17 @@ static void post_chat(const char *text)
     }
     ESP_LOGI(TAG, "heard: \"%s\"", text);
     emit(MUSE_HATCH_EV_HEARD, text);
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+    /* The history page's user side, and the notes page's list: a heard
+     * turn is a voice note. RAM only (muse_review.h). */
+    muse_history_add_user(s_turn.review, text);
+    muse_notes_add(text);
+#endif
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    send_chat(text, "voice", true);   /* spoken reply, fetched by start_tts */
+#else
     send_chat(text, "text", true);
+#endif
 }
 
 /* A typed turn: the text goes straight to the chat. */
@@ -1799,6 +1812,9 @@ static void text_begin(const char *text, bool ui_text = false)
         return;
     }
     ESP_LOGI(TAG, "typed turn: %u bytes (ui=%d)", (unsigned)strlen(text), (int)ui_text);
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+    muse_history_add_user(s_turn.review, text);
+#endif
     send_chat(text, "text", false);
     if (s_turn.phase == P_WAIT_REPLY) {
         mark(M_SENT);
@@ -1822,10 +1838,54 @@ static void text_begin(const char *text)
         return;
     }
     ESP_LOGI(TAG, "typed turn: %u bytes", (unsigned)strlen(text));
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+    muse_history_add_user(s_turn.review, text);
+#endif
     send_chat(text, "text", false);
     if (s_turn.phase == P_WAIT_REPLY) {
         mark(M_SENT);
         muse_hatch_console("sent", nullptr, "\"bytes\":%u", (unsigned)strlen(text));
+    }
+}
+#endif
+
+#if CONFIG_MUSE_PHOTO_NOTES
+/* A gallery photo sent on its own: a typed turn carrying the image item,
+ * so it lands in the chat like a photo from the app. Takes `photo` (the
+ * base64 JPEG) and frees it once the body holds its own copy. */
+static void gallery_photo_begin(char *photo)
+{
+    static const char *message = "Here's a photo I just took on my Charm - take a look!";
+    if (!turn_start(0, true)) {
+        free(photo);
+        return;
+    }
+    cJSON *body = cJSON_CreateObject();
+    cJSON *items = body ? cJSON_AddArrayToObject(body, "items") : nullptr;
+    cJSON *item = items ? cJSON_CreateObject() : nullptr;
+    bool ok = body && items && item
+        && cJSON_AddStringToObject(body, "message", message)
+        && cJSON_AddStringToObject(body, "output_modality", "text")
+        && cJSON_AddStringToObject(item, "type", "image")
+        && cJSON_AddStringToObject(item, "mime_type", "image/jpeg")
+        && cJSON_AddStringToObject(item, "filename", "photo.jpg")
+        && cJSON_AddStringToObject(item, "data_base64", photo)
+        && cJSON_AddItemToArray(items, item);
+    free(photo);
+    if (!ok) {
+        if (item && (!items || !items->child)) cJSON_Delete(item);
+        cJSON_Delete(body);
+        turn_fail("OUT OF MEMORY");
+        return;
+    }
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+    muse_history_add_user(s_turn.review, "[Photo from Charm gallery]");
+#endif
+    ESP_LOGI(TAG, "gallery photo turn");
+    send_chat(message, "text", false, body);
+    if (s_turn.phase == P_WAIT_REPLY) {
+        mark(M_SENT);
+        muse_hatch_console("sent", nullptr, "\"photo\":true");
     }
 }
 #endif
@@ -2150,9 +2210,16 @@ static void message_done(int i, const char *final_text)
         ESP_LOGI(TAG, "message %s done (%u chars)", m.id, (unsigned)n);
         return;
     }
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    /* A voice-modality reply is spoken even if it carried no text deltas. */
+    if ((m.len || (m.id[0] && strcmp(m.id, "local-notice"))) && m.tts == TTS_NONE) {
+        m.tts = TTS_QUEUED;
+    }
+#else
     if (m.len && m.tts == TTS_NONE) {
         m.tts = TTS_QUEUED;
     }
+#endif
     ESP_LOGI(TAG, "message %s done (%u chars)", m.id, (unsigned)m.len);
 }
 
@@ -2621,6 +2688,39 @@ static bool has_reply_text(void)
 }
 #endif
 
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+/* Opens the MP3 speech fetch for message i (a voice-modality reply). The
+ * legacy path is the pre-/api spelling older VMs serve; tts_end() retries
+ * it once on a 404, as the Linux client's stream_tts does. */
+static bool open_tts(int i, bool legacy)
+{
+    char path[288];
+    char *o = path + snprintf(path, sizeof(path), "%s?message_id=",
+                              legacy ? "/voice/tts-stream" : "/api/voice/tts-stream");
+    for (const char *p = s_turn.msgs[i].id; *p && o < path + sizeof(path) - 4; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' || ch == '_' || ch == '~') {
+            *o++ = (char)ch;
+        } else {
+            o += snprintf(o, 4, "%%%02X", ch);
+        }
+    }
+    *o = '\0';
+    int64_t id = open_stream(K_TTS, "GET", path, nullptr, "audio/mpeg", nullptr, true);
+    if (!id) {
+        return false;
+    }
+    stream_t *s = find_stream(id);
+    if (!s) {
+        return false;
+    }
+    s->msg = i;
+    mark(M_TTS);
+    return true;
+}
+#endif
+
 static void start_tts(void)
 {
     if (s_turn.tts_msg >= 0) {
@@ -2652,21 +2752,6 @@ static void start_tts(void)
         if (m.tts != TTS_QUEUED) {
             continue;
         }
-        /*
-         * Replies are text, shown at reading pace: silence in place of speech
-         * paces the captions and ends the turn. To speak them instead, send
-         * the message's text (s_turn.texts + i * TEXT_MAX, if texts was
-         * allocated; up to TEXT_MAX - 1 bytes) to a TTS API of your choice and
-         * play the MP3 it returns. In place of the silence below: keep
-         * m.tts = TTS_ACTIVE and s_turn.tts_msg = i, set s_turn.silent = false,
-         * m.pcm_start = s_turn.pcm_out, m.pcm_frames = 0, s_turn.mp3_len = 0,
-         * s_turn.mp3_ended = false, s_turn.kbps = 0, s_turn.down_rate = 0 and
-         * mp3dec_init(&s_turn.dec). Then, on this task, pass the MP3 to
-         * tts_data() as it arrives (it buffers up to MP3_BUF and drops the
-         * rest, so hold off while it's full) and set s_turn.mp3_ended at the
-         * end. decode() plays it at the speaker's volume, captions following,
-         * and finishes the message once it's drained.
-         */
         m.pcm_start = s_turn.pcm_out;
         /* Paced to the text kept: a reply longer than CAPTION_TEXT shows what
          * was kept at reading pace, not stretched over the whole reply's time
@@ -2676,6 +2761,29 @@ static void start_tts(void)
         m.tts = TTS_ACTIVE;
         s_turn.tts_msg = i;
         s_turn.silent = true;
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        /* The Watcher asked for a voice-modality reply (muse_chat_priv.h):
+         * fetch its speech as MP3 and play it on the charm, so a wheel-hold
+         * voice note is answered out loud. Speaker off (or volume 0), a
+         * local notice, or a failed open keeps the silent reading pace.
+         * decode() plays the MP3 at the speaker's volume, captions
+         * following; tts_end() falls back to silent pacing if the fetch
+         * fails before any audio arrives. */
+        if (muse_settings_speaker_on() && muse_settings_volume() > 0 &&
+            strcmp(m.id, "local-notice") && open_tts(i, false)) {
+            s_turn.silent = false;
+            s_turn.tts_legacy = false;
+            s_turn.mp3_len = 0;
+            s_turn.mp3_ended = false;
+            s_turn.kbps = 0;
+            s_turn.down_rate = 0;
+            mp3dec_init(&s_turn.dec);
+            m.pcm_frames = (uint32_t)(shown * MIC_RATE / SPEECH_CHARS_PER_S);
+            ESP_LOGI(TAG, "speaking message %s (%u chars)", m.id, (unsigned)m.len);
+            show_reply_start(m);
+            return;
+        }
+#endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
         s_turn.pace_us = now_us();
 #endif
@@ -2707,16 +2815,37 @@ static void tts_data(const uint8_t *data, size_t len)
 static void tts_end(stream_t *s, bool ok)
 {
     int i = s->msg;
+    int status = s->status;
     close_stream(s);
     if (i < 0 || i != s_turn.tts_msg) {
         return;
     }
     if (ok) {
         s_turn.mp3_ended = true;   /* decode() drains the rest, then finishes */
-    } else {
-        s_turn.msgs[i].tts = TTS_FINISHED;
-        s_turn.tts_msg = -1;
+        return;
     }
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    if (status == 404 && !s_turn.tts_legacy && !s_turn.mp3_len) {
+        s_turn.tts_legacy = true;
+        if (open_tts(i, true)) {
+            return;   /* the legacy spelling, once */
+        }
+    }
+    if (!s_turn.mp3_len && !s_turn.kbps) {
+        /* No speech arrived (endpoint missing, reply not voice-modality):
+         * pace the captions silently instead of ending the reply at once,
+         * so the text still shows at reading pace. */
+        ESP_LOGW(TAG, "TTS fetch failed (HTTP %d): showing reply silently", status);
+        msg_t &m = s_turn.msgs[i];
+        size_t shown = s_turn.texts ? CAPTION_LEN(s_turn.texts + i * TEXT_MAX) : m.len;
+        m.pcm_start = s_turn.pcm_out;
+        m.pcm_frames = (uint32_t)(shown * MIC_RATE / TEXT_CHARS_PER_S);
+        s_turn.silent = true;
+        return;
+    }
+#endif
+    s_turn.msgs[i].tts = TTS_FINISHED;
+    s_turn.tts_msg = -1;
 }
 
 /* Speaker off: queues the shown message's silence while the reply buffer has room. */
@@ -3273,6 +3402,14 @@ static void handle(const cmd_t &cmd)
     case CMD_PHOTO:
         photo_attach(cmd.text, cmd.len, cmd.gen);
         break;
+    case CMD_GALLERY_PHOTO:
+        if (s_turn.phase != P_IDLE && !s_turn.text) {
+            muse_hatch_console("error", "BUSY WITH A VOICE TURN", nullptr);
+            free(cmd.text);
+        } else {
+            gallery_photo_begin(cmd.text);   /* takes it */
+        }
+        break;
 #endif
     case CMD_INCOMING:
         if (cmd.gen != s_gen.load()) {
@@ -3700,6 +3837,20 @@ extern "C" bool muse_chat_attach_jpeg(char *jpeg_base64, size_t len, uint32_t no
         return false;
     }
     cmd_t cmd{ CMD_PHOTO, note, jpeg_base64, len };
+    if (xQueueSend(s_cmds, &cmd, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        free(jpeg_base64);
+        return false;
+    }
+    return true;
+}
+
+extern "C" bool muse_chat_send_photo_jpeg(char *jpeg_base64, size_t len)
+{
+    if (!s_cmds || len > MUSE_CHAT_PHOTO_MAX || !muse_chat_is_jpeg_base64(jpeg_base64, len)) {
+        free(jpeg_base64);
+        return false;
+    }
+    cmd_t cmd{ CMD_GALLERY_PHOTO, 0, jpeg_base64, len };
     if (xQueueSend(s_cmds, &cmd, pdMS_TO_TICKS(1000)) != pdTRUE) {
         free(jpeg_base64);
         return false;

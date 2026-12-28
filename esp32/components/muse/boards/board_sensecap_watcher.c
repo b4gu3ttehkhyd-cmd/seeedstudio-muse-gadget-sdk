@@ -870,8 +870,10 @@ static void lcd_power(bool on)
 /*
  * Screen off: LVGL stops and the chip light-sleeps in wait_buttons(). PCNT has
  * to stop too: it holds the APB clock up, and light sleep would stop it
- * anyway. Instead each wheel line wakes the chip, and interrupts, at the level
- * it isn't at now. The panel sleeps, then loses its rail: left scanning with
+ * anyway. Press-only wake (Jeffrey): the wheel lines are NOT armed as wake
+ * sources, so rolling the wheel never lights the screen; only the wheel
+ * push (expander INT, wait_buttons) wakes it. The panel sleeps, then loses
+ * its rail: left scanning with
  * its backlight off, its touch interrupt reached the expander about six times
  * a second, and each one woke the chip. Touch doesn't wake it while paused, so
  * nothing is lost; the touch driver restarts the controller on its first read
@@ -890,10 +892,10 @@ static void display_pause(bool pause)
         pcnt_unit_disable(s_knob);
         s_wheel_moved = false;
         for (int i = 0; i < 2; i++) {
-            gpio_wakeup_enable(lines[i], gpio_get_level(lines[i]) ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
-            gpio_intr_enable(lines[i]);
+            gpio_intr_disable(lines[i]);   /* rolling must not wake: press only */
+            gpio_wakeup_disable(lines[i]);
         }
-        esp_sleep_enable_gpio_wakeup();
+        esp_sleep_enable_gpio_wakeup();   /* for the push's EXP_INT (wait_buttons), not the wheel lines */
     } else {
         esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
         for (int i = 0; i < 2; i++) {
@@ -1059,11 +1061,11 @@ static unsigned poll_wheel_turn(void)
     static int moved;
     int n = 0;
     if (s_paused) {
-        if (!s_wheel_moved) return 0;
+        /* Screen off: a roll is not a wake and not a scroll. Discard it
+         * (and any stale edge) so waking by press starts from rest. */
         s_wheel_moved = false;
         moved = 0;
-        /* PCNT stops during sleep; the first edge opens the first page. */
-        return MUSE_BTN_REVIEW_NEXT;
+        return 0;
     } else if (pcnt_unit_get_count(s_knob, &n) == ESP_OK && n) {
         pcnt_unit_clear_count(s_knob);
     }
@@ -1082,8 +1084,8 @@ static unsigned poll_buttons(void)
 }
 
 /*
- * Display paused: sleeps until the wheel turns (display_pause armed its
- * lines) or an expander input changes: the push, USB power, the charger, the
+ * Display paused: sleeps until an expander input changes: the wheel push
+ * (the only wake), USB power, the charger, the
  * touch panel's interrupt. poll_buttons() reads the inputs before each wait,
  * which lets EXP_INT go high again. If it's low already, an input changed
  * since then: a noisy one can't make this poll faster than it did without
@@ -2032,6 +2034,10 @@ static const muse_board_t s_board = {
     .panel_stack_free = muse_lcd_bands_stack_free,
     .frame_x_align = 4,
     .audio_init = audio_init,
+    /* Phase 2: replies/sounds through the speech makeup chain (muse_spk_dsp,
+     * Watcher-safe defaults + limiter ceiling there); raw codec volume alone
+     * was too quiet at max. Tune on device with >spk.dsp. */
+    .speaker_speech_chain = true,
     /* set_mic_gain's 100 (ES7243E / ES7243): the tuned gain, 30 dB, until this board's
      * 30 cm speech clip check is measured; then raised to the measured ceiling. */
     .mic_gain_speech_max_db = MUSE_MIC_GAIN_TUNED,

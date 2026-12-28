@@ -105,7 +105,9 @@ float muse_audio_dbfs(const int16_t *mono, size_t frames);
 /* RMS of a buffer mapped to a 0..1 perceptual level. */
 float muse_audio_level(const int16_t *mono, size_t frames);
 
-/* Short UI chirp: rising for "go", falling for "done". */
+/* Short UI chirp: rising for "go", falling for "done". Scaled by the ding
+ * volume (muse_settings_ding_volume) and played past the speech chain, so
+ * it stays a cue under the voice, not as loud as it. */
 void muse_audio_chirp(int rising);
 /* Two-note "ping" for a reply that just arrived. */
 void muse_audio_notify(void);

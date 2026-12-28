@@ -423,11 +423,22 @@ void muse_state_nudge(void)
 
 void muse_state_flash(void)
 {
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    /* Press-only wake (Jeffrey): a reply must not light a dark screen, and
+     * the white double-pulse over a lit face read as a weird flash after
+     * push-to-talk. The notify ping (muse_voice.c) still sounds; the reply
+     * caption/review is there on the next press. */
+    if (!muse_state_asleep()) {
+        muse_state_poke();
+    }
+    s_flash_start_us = 0;
+#else
     if (muse_state_asleep()) {
         muse_state_set_asleep(false);
     }
     muse_state_poke();
     s_flash_start_us = esp_timer_get_time();
+#endif
 }
 
 float muse_state_flash_level(void)

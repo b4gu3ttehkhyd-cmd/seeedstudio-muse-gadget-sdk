@@ -114,12 +114,14 @@ menu "Muse"
 
     config MUSE_LATEST_REPLY
         bool "Latest reply screen"
-        depends on MUSE_BOARD_WAVESHARE_S3_175C && SPIRAM && MUSE_HATCH
+        depends on (MUSE_BOARD_WAVESHARE_S3_175C || MUSE_BOARD_SENSECAP_WATCHER) && SPIRAM && MUSE_HATCH
         default y
         help
             Swipe right from Main to reread the latest received answer.
             Keeps up to 32 KiB in PSRAM until reboot; receiver message slots
-            use 256 KiB. No conversation text is written to flash.
+            use 256 KiB. No conversation text is written to flash. On the
+            SenseCAP Watcher this also adds the chat-history, notes and
+            (with the camera) gallery pages left of it, all RAM-only.
 
     choice MUSE_BOARD
         prompt "Board with the full UI"
@@ -922,7 +924,7 @@ if MUSE_REALTIME_VOICE
 
     config MUSE_REALTIME_VOICE_IDLE_S
         int "Hang up after this many quiet seconds"
-        range 15 1800
+        range 15 86400
         default 45
         help
             Nothing said and nothing audible from Muse for this long ends
@@ -930,7 +932,7 @@ if MUSE_REALTIME_VOICE
 
     config MUSE_REALTIME_VOICE_MAX_S
         int "Longest call, in seconds"
-        range 60 7200
+        range 60 86400
         default 900
 
     config MUSE_REALTIME_VOICE_GREETING

@@ -47,6 +47,7 @@
 
 typedef enum {
     MUSE_SETTING_VOLUME,
+    MUSE_SETTING_DING_VOLUME,   /* the ding/notify trim; read where the ding plays */
     MUSE_SETTING_SPEAKER,
     MUSE_SETTING_MIC_GAIN,
     MUSE_SETTING_BRIGHTNESS,
@@ -55,6 +56,7 @@ typedef enum {
     MUSE_SETTING_BLE,
     MUSE_SETTING_HATCH,
     MUSE_SETTING_VOICE_NOTES,
+    MUSE_SETTING_VOICE_BARGE,   /* interrupt-by-talking opt-in; read where the mic is watched */
 #if CONFIG_MUSE_AVATAR_SYNC
     MUSE_SETTING_AVATAR,
 #endif
@@ -110,7 +112,14 @@ void muse_settings_set_observer(muse_setting_cb_t cb);
  * (only the set-up state is read again, mg_ble_set_up_refresh). */
 void muse_settings_set_token_observer(void (*cb)(bool stored));
 
-int muse_settings_volume(void);         /* 0..100 */
+int muse_settings_volume(void);         /* 0..100: the voice (speaker) volume */
+/* The ding (push-to-talk chirp + reply notify) trim, 0..100 percent of the
+ * ding's own level, on top of the voice volume. Default 40: the ding used
+ * to ride the speech chain's makeup gain and startled; the voice stays as
+ * loud as the volume above says. Persisted ("ding_vol"). */
+#define MUSE_DING_VOLUME_DEFAULT 40
+int muse_settings_ding_volume(void);
+void muse_settings_set_ding_volume(int pct);
 bool muse_settings_speaker_on(void);    /* off: replies are shown, not played */
 int muse_settings_mic_gain(void);       /* dB, 0..MUSE_MIC_GAIN_MAX */
 int muse_settings_brightness(void);     /* 10..100 */
@@ -137,6 +146,14 @@ bool muse_settings_ble_on(void);
 /* StopWatch: false selects realtime PTT; true selects voice notes only. */
 bool muse_settings_voice_notes(void);
 void muse_settings_set_voice_notes(bool on);
+/* Interrupt by talking (Settings > Sound, Watcher live calls): while Muse
+ * speaks, sustained loud speech at the mic interrupts her reply like a
+ * wheel press. Default OFF so other people / outside noise cannot trigger
+ * it; the wheel-press interrupt is always on regardless. Persisted in NVS
+ * ("voice_barge"); read from the voice task, so it is atomic like
+ * voice_notes. */
+bool muse_settings_voice_barge_in(void);
+void muse_settings_set_voice_barge_in(bool on);
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 bool muse_settings_wakeword_on(void);   /* hands-free listening opt-in; default off */
 #endif

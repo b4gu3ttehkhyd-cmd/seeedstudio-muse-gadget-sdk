@@ -46,7 +46,7 @@ static const char *TAG = "camera_sscma";
 #define RESET_HOLD_MS 100
 #define RESET_START_MS 200
 #define BOOT_MS 5000             /* power-up to its first answer */
-#define BOOT_RETRY_MS 250        /* asks again this often while it boots */
+#define BOOT_RETRY_MS 120        /* asks again this often while it boots: sooner first frame */
 #define REPLY_MS 3000
 #define SAMPLE_MS 8000           /* the SAMPLE event, with the image */
 #define POLL_MS 10
@@ -303,7 +303,8 @@ static void sscma_release(camera_frame_t *frame)
 /* ---- Stream ---- */
 
 #define STREAM_STACK 8192
-#define STREAM_FRAME_MS 1000     /* looks for a stop this often when no frame comes */
+#define STREAM_FRAME_MS 250      /* looks for a stop this often when no frame comes */
+#define STREAM_BREAK_MS 150      /* AT+BREAK's answer is a courtesy: power_down() stops it anyway */
 #define STREAM_STOP_MS 5000
 
 static camera_frame_cb_t s_on_frame;
@@ -324,7 +325,9 @@ static void stream_task(void *arg)
         }
         cJSON_Delete(event);
     }
-    request("AT+BREAK\r\n", "BREAK", REPLY_MS);
+    /* Short wait: the chip is powered down right after either way, so a
+     * slow or missing BREAK answer must not hold the screen hostage. */
+    request("AT+BREAK\r\n", "BREAK", STREAM_BREAK_MS);
     power_down();
     ESP_LOGI(TAG, "stream stopped");
     xSemaphoreGive(s_stopped);

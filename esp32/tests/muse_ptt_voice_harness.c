@@ -792,7 +792,7 @@ int main(int argc,char **argv) {
             assert(can_record() && s_rec);
             size_t got=0; char why[64]="";
             int before=notes;
-            (void)record(false,false,&got,why,sizeof(why));
+            (void)record(false,false,&got,why,sizeof(why),NULL);
             assert(notes==before && !s_live);   /* never streamed */
             hold_rec(false);
             assert(!held_due() && !s_held_count);
@@ -866,7 +866,7 @@ int main(int argc,char **argv) {
         synthetic_up_frame=f0+SETTLE_CHUNKS+3;
         size_t held;
         char why[96];
-        assert(record(true,true,&held,why,sizeof(why)));
+        assert(record(true,true,&held,why,sizeof(why),NULL));
         assert(note_frames==(size_t)(frame-f0-SETTLE_CHUNKS)*MUSE_AUDIO_CHUNK);   /* every read after the settle, none of it */
         drop_rec(); free(s_pre); return 0;
     }
@@ -884,7 +884,7 @@ int main(int argc,char **argv) {
         note_release_frame=60;
         size_t held;
         char why[96];
-        assert(record(true,false,&held,why,sizeof(why)) && notes==1);
+        assert(record(true,false,&held,why,sizeof(why),NULL) && notes==1);
         assert(frame>=60 && frame<=60+7 && !turn_ended_calls);
         drop_rec(); free(s_pre); return 0;
     }
@@ -901,7 +901,7 @@ int main(int argc,char **argv) {
 #endif
         size_t held;
         char why[96];
-        assert(record(true,false,&held,why,sizeof(why)) && notes==1);
+        assert(record(true,false,&held,why,sizeof(why),NULL) && notes==1);
         assert(frame>10 && frame<=10+7 && s_press_synthetic && !note_ptt_calls);
         drop_rec(); free(s_pre); return 0;
     }
@@ -950,7 +950,7 @@ int main(int argc,char **argv) {
 #endif
         size_t held;
         char why[96]="x";
-        assert(!record(true,false,&held,why,sizeof(why)) && !why[0]);
+        assert(!record(true,false,&held,why,sizeof(why),NULL) && !why[0]);
         assert(backlog_takes==1 && !notes && !note_frames && !s_rec_n && !s_seed_frames && turn_ended_calls==1 && !frame);
         free(s_seed); s_seed=NULL; drop_rec(); free(s_pre); return 0;
     }
@@ -968,7 +968,7 @@ int main(int argc,char **argv) {
         note_release_frame=60;
         size_t held;
         char why[96];
-        assert(record(true,false,&held,why,sizeof(why)) && notes==1);
+        assert(record(true,false,&held,why,sizeof(why),NULL) && notes==1);
         assert(frame>=60 && frame<=60+7 && !s_press_synthetic);
         drop_rec(); free(s_pre); return 0;
     }
@@ -987,7 +987,7 @@ int main(int argc,char **argv) {
         size_t held;
         char why[96];
         int ended_before=turn_ended_calls;
-        assert(!record(true,false,&held,why,sizeof(why)));
+        assert(!record(true,false,&held,why,sizeof(why),NULL));
         assert(why[0]=='\0' && s_rec==NULL && turn_ends==0);
         assert(turn_cancels==(notes>0));   /* a streamed start is abandoned */
         assert(turn_ended_calls==ended_before+1);   /* the glue hears the turn is over */
@@ -1007,7 +1007,7 @@ int main(int argc,char **argv) {
         s_rec=NULL;   /* stream as taken, so every chunk sent is visible */
         size_t held;
         char why[96];
-        assert(!record(true,false,&held,why,sizeof(why)) && why[0]=='\0');
+        assert(!record(true,false,&held,why,sizeof(why),NULL) && why[0]=='\0');
         assert(notes==0 && note_frames==0 && turn_cancels==0 && frame==0);
         free(s_seed); s_seed=NULL; free(s_pre); return 0;
     }
@@ -1040,7 +1040,7 @@ int main(int argc,char **argv) {
         s_rec=malloc(MAX_FRAMES*sizeof(*s_rec));
         size_t held;
         char why[96];
-        assert(record(true,false,&held,why,sizeof(why)));
+        assert(record(true,false,&held,why,sizeof(why),NULL));
         assert(!s_press_synthetic && turn_cancels==0 && s_rec!=NULL && s_rec_n>=8*MUSE_AUDIO_CHUNK);
         free(s_seed); s_seed=NULL; drop_rec(); free(s_pre); return 0;
     }
@@ -1063,7 +1063,7 @@ int main(int argc,char **argv) {
         s_rec=malloc(MAX_FRAMES*sizeof(*s_rec));
         size_t held;
         char why[96];
-        assert(record(true,false,&held,why,sizeof(why)) && backlog_takes==1);
+        assert(record(true,false,&held,why,sizeof(why),NULL) && backlog_takes==1);
         size_t chunks=s_rec_n/MUSE_AUDIO_CHUNK;
         assert(chunks>=6);
         for(size_t k=0;k<chunks;k++)
@@ -1084,7 +1084,7 @@ int main(int argc,char **argv) {
 #endif
         size_t held;
         char why[96];
-        assert(record(true,false,&held,why,sizeof(why)) && notes==1);
+        assert(record(true,false,&held,why,sizeof(why),NULL) && notes==1);
         assert(frame>40 && frame<=40+7 && note_frames<MAX_FRAMES);
         assert(!turn_ended_calls);   /* the glue's own release ended it */
         drop_rec(); free(s_pre); return 0;
@@ -1113,7 +1113,7 @@ int main(int argc,char **argv) {
         xQueueSend(&queue,&up,0);
         size_t held;
         char why[96];
-        assert(record(false,false,&held,why,sizeof(why)) && notes==1);
+        assert(record(false,false,&held,why,sizeof(why),NULL) && notes==1);
         assert(frame>=60 && frame<=60+7);   /* the real release (toggle: press) ended it */
         drop_rec(); free(s_pre); return 0;
     }
@@ -1129,7 +1129,7 @@ int main(int argc,char **argv) {
 #endif
         size_t held;
         char why[96];
-        assert(record(true,false,&held,why,sizeof(why)) && notes==1);
+        assert(record(true,false,&held,why,sizeof(why),NULL) && notes==1);
         assert(turn_ended_calls==1);
         drop_rec(); free(s_pre); return 0;
     }
@@ -1202,7 +1202,7 @@ int main(int argc,char **argv) {
 #endif
         size_t held;
         char why[96];
-        assert(record(false,false,&held,why,sizeof(why)) && notes==1);
+        assert(record(false,false,&held,why,sizeof(why),NULL) && notes==1);
         if(note_frames!=expected_frames) fprintf(stderr,"%d: sent %zu, expected %zu\n",scenario,note_frames,expected_frames);
         assert(note_frames==expected_frames);
         assert(!memcmp(uploaded_pcm,expected_pcm,note_frames*sizeof(*uploaded_pcm)));

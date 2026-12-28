@@ -102,6 +102,17 @@ void muse_hatch_turn_cancel(void);
  */
 #define MUSE_CHAT_PHOTO_MAX (256u * 1024u)
 bool muse_chat_attach_jpeg(char *jpeg_base64, size_t len, uint32_t note);
+/*
+ * Sends a photo on its own, as a chat message with the image attached (the
+ * gallery's "Send to Tofu"): a typed turn whose body carries the image
+ * item, so it lands in the chat like a photo sent from the app and the
+ * reply is stored for the latest-reply/history pages. Takes ownership of
+ * the malloc'd base64 JPEG (up to MUSE_CHAT_PHOTO_MAX bytes) and frees it
+ * in every case. False if it can't be queued (not a base64 JPEG, too
+ * large, or no voice session); a voice turn in progress also drops it
+ * rather than interrupting the note.
+ */
+bool muse_chat_send_photo_jpeg(char *jpeg_base64, size_t len);
 /* The note muse_hatch_turn_begin() just started (voice task). */
 uint32_t muse_chat_note_id(void);
 

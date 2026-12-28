@@ -220,13 +220,8 @@ static tofu_frame_id_t select_tofu_frame(muse_mode_t mode, float now_s, float le
                                          bool petting, bool greeting)
 {
     if (petting) {
-        uint8_t kind = s_pet_kind % 3u;
-        if (kind == 0u) {
-            return (((int)(now_s * 6.0f)) & 1) ? TOFU_FRAME_HAPPY_1 : TOFU_FRAME_HAPPY_0;
-        } else if (kind == 1u) {
-            return TOFU_FRAME_KISS_0;
-        }
-        return TOFU_FRAME_SHY_0;
+        /* Touch reactions are shy and kiss only (Phase 2): no happy/hop pose. */
+        return (s_pet_kind % 2u) ? TOFU_FRAME_KISS_0 : TOFU_FRAME_SHY_0;
     }
 
     switch (mode) {
@@ -346,7 +341,7 @@ static uint32_t ring_color_for(muse_mode_t mode, bool working)
 static void on_tofu_clicked(lv_event_t *e)
 {
     (void)e;
-    muse_state_make_happy();
+    /* No make_happy: a touch is shy/kiss only, with no hop (Phase 2). */
     s_pet_start = -1.0f;   /* latched on next tick with current time */
 }
 
@@ -407,7 +402,7 @@ void muse_charm_ui_pet(float now_s)
 {
     s_pet_start = now_s;
     s_pet_until = now_s + 1.35f;
-    s_pet_kind = (uint8_t)((s_pet_kind + 1u) % 3u);
+    s_pet_kind = (uint8_t)((s_pet_kind + 1u) % 2u);   /* shy, kiss, shy, ... */
 }
 
 void muse_charm_ui_build(const muse_charm_cfg_t *cfg)
@@ -426,7 +421,7 @@ void muse_charm_ui_build(const muse_charm_cfg_t *cfg)
     s_last_rev[0] = '\0';
     s_pet_start = 0;
     s_pet_until = 0;
-    s_pet_kind = 2; /* first tap cycles to 0 (joyful jump) */
+    s_pet_kind = 1; /* first tap cycles to 0 (shy), then kiss */
     s_greet_start = -1.0f;
 #if CONFIG_MUSE_TOFU_AVATAR
     s_last_frame = -1;
@@ -577,14 +572,14 @@ void muse_charm_ui_build(const muse_charm_cfg_t *cfg)
     lv_obj_remove_flag(s_cap_card, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_width(s_cap_card, CAPTION_CARD_W);
     lv_obj_set_height(s_cap_card, LV_SIZE_CONTENT);
-    lv_obj_set_style_max_height(s_cap_card, 84, 0);
+    lv_obj_set_style_max_height(s_cap_card, 92, 0);   /* a full 3-line page fits: no dots truncation */
     lv_obj_set_style_radius(s_cap_card, 18, 0);
     lv_obj_set_style_bg_color(s_cap_card, lv_color_hex(s_pal->pill_bg), 0);
     lv_obj_set_style_bg_opa(s_cap_card, LV_OPA_90, 0);
     lv_obj_set_style_border_width(s_cap_card, 1, 0);
     lv_obj_set_style_border_color(s_cap_card, lv_color_hex(s_pal->pill_border), 0);
     lv_obj_set_style_pad_hor(s_cap_card, 14, 0);
-    lv_obj_set_style_pad_ver(s_cap_card, 8, 0);
+    lv_obj_set_style_pad_ver(s_cap_card, 7, 0);
     lv_obj_align(s_cap_card, LV_ALIGN_BOTTOM_MID, 0, -48);
     lv_obj_add_flag(s_cap_card, LV_OBJ_FLAG_HIDDEN);
 
@@ -593,9 +588,18 @@ void muse_charm_ui_build(const muse_charm_cfg_t *cfg)
     lv_obj_set_style_text_font(s_cap_lbl, &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_color(s_cap_lbl, lv_color_hex(s_pal->text), 0);
     lv_obj_set_style_text_align(s_cap_lbl, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_line_space(s_cap_lbl, 3, 0);
-    lv_label_set_long_mode(s_cap_lbl, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_line_space(s_cap_lbl, 2, 0);
+    lv_label_set_long_mode(s_cap_lbl, LV_LABEL_LONG_MODE_WRAP);   /* wheel pages whole lines; never dots */
     lv_label_set_text(s_cap_lbl, "");
+
+    /* Call/mute stay tappable above the caption card and aura: nothing
+     * built after them may cover the pills (post-PTT Call lock). */
+    lv_obj_add_flag(s_call_btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_move_foreground(s_call_btn);
+    if (s_mute_btn) {
+        lv_obj_add_flag(s_mute_btn, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_move_foreground(s_mute_btn);
+    }
 
     s_rev_lbl = lv_label_create(s_face);
     lv_obj_set_style_text_font(s_rev_lbl, &lv_font_montserrat_14, 0);
@@ -662,17 +666,12 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
         aura_d = s_aura_base_d + (int)lroundf(sinf(now_s * 2.1f) * 4.0f);
     }
 
-    /* Cute tap/pet bounce while Tofu performs her animated reaction pose. */
-    bool petting = (s_pet_until > now_s) || (happy > 0.05f);
+    /* Touch reaction (shy/kiss) in place: no hop, and a happy state from a
+     * finished turn never poses as a touch. Gentle breathing above stays. */
+    (void)happy;
+    bool petting = s_pet_until > now_s;
     bool greeting = (mode == MUSE_MODE_IDLE) && (now_s - s_greet_start >= 0.0f)
                     && (now_s - s_greet_start < 2.2f);
-    if (s_pet_until > now_s) {
-        float u = (now_s - s_pet_start) / 1.35f;
-        if (u < 0.0f) u = 0.0f;
-        if (u > 1.0f) u = 1.0f;
-        float hop = sinf(u * 3.1415926f * 2.0f) * (1.0f - u);
-        ty -= (int)lroundf(fabsf(hop) * 8.0f);
-    }
 
 #if CONFIG_MUSE_TOFU_AVATAR
     tofu_frame_id_t frame = select_tofu_frame(mode, now_s, level, petting, greeting);

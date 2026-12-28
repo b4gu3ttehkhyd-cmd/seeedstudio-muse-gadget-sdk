@@ -32,6 +32,11 @@ static int gain_writes;
 static bool vol_saved, spk_saved;
 static uint8_t vol_value, spk_value;
 static int vol_writes;
+/* The ding volume's key. */
+static bool ding_saved;
+static bool barge_saved; static uint8_t barge_value; static int barge_writes;
+static uint8_t ding_value;
+static int ding_writes;
 esp_err_t nvs_flash_init(void) { return ESP_OK; }
 esp_err_t nvs_flash_erase(void) { assert(!"must preserve existing NVS"); return ESP_FAIL; }
 esp_err_t nvs_open(const char *ns,nvs_open_mode_t mode,nvs_handle_t *h) {
@@ -44,6 +49,8 @@ esp_err_t nvs_get_u8(nvs_handle_t h,const char *key,uint8_t *v) {
     if(!strcmp(key,"mic_gain") && gain_saved) { *v=gain_value; return ESP_OK; }
     if(!strcmp(key,"volume") && vol_saved) { *v=vol_value; return ESP_OK; }
     if(!strcmp(key,"speaker") && spk_saved) { *v=spk_value; return ESP_OK; }
+    if(!strcmp(key,"ding_vol") && ding_saved) { *v=ding_value; return ESP_OK; }
+    if(!strcmp(key,"voice_barge") && barge_saved) { *v=barge_value; return ESP_OK; }
     return ESP_FAIL;
 }
 esp_err_t nvs_erase_key(nvs_handle_t h,const char *key) {
@@ -60,6 +67,8 @@ esp_err_t nvs_set_u8(nvs_handle_t h,const char *key,uint8_t v) {
     if(!strcmp(key,"mic_gain")) { gain_saved=true; gain_value=v; ++gain_writes; return ESP_OK; }
     if(!strcmp(key,"volume")) { vol_saved=true; vol_value=v; ++vol_writes; return ESP_OK; }
     if(!strcmp(key,"speaker")) { spk_saved=true; spk_value=v; ++vol_writes; return ESP_OK; }
+    if(!strcmp(key,"ding_vol")) { ding_saved=true; ding_value=v; ++ding_writes; return ESP_OK; }
+    if(!strcmp(key,"voice_barge")) { barge_saved=true; barge_value=v; ++barge_writes; return ESP_OK; }
     assert(!strcmp(key,"voice_notes")); saved=true; value=v; return ESP_OK;
 }
 esp_err_t nvs_commit(nvs_handle_t h) {
@@ -223,10 +232,51 @@ static int bench_volume(void) {
     assert(!strcmp(MUSE_VOL_USAGE, "vol=N (0-100, RAM only), vol=saved or vol?"));
     return 0;
 }
+/* The ding volume: a fresh NVS boots at the lower default (the voice volume
+ * untouched), a choice persists across a reboot, and out-of-range clamps. */
+static int ding_notices;
+static void ding_changed(muse_setting_t what) { assert(what==MUSE_SETTING_DING_VOLUME); ++ding_notices; }
+static int ding_volume(void) {
+    ding_saved=false; ding_writes=0;
+    s.ding_volume=MUSE_DING_VOLUME_DEFAULT; s.volume=CONFIG_MUSE_DEFAULT_VOLUME;
+    assert(muse_settings_init()==ESP_OK);
+    assert(muse_settings_ding_volume()==MUSE_DING_VOLUME_DEFAULT && MUSE_DING_VOLUME_DEFAULT<100);
+    assert(muse_settings_volume()==CONFIG_MUSE_DEFAULT_VOLUME && !ding_saved && ding_writes==0);
+    muse_settings_set_listener(ding_changed);
+    muse_settings_set_ding_volume(25);
+    assert(muse_settings_ding_volume()==25 && ding_saved && ding_value==25 && ding_writes==1 && ding_notices==1);
+    assert(muse_settings_volume()==CONFIG_MUSE_DEFAULT_VOLUME);   /* the voice stays loud */
+    s.ding_volume=MUSE_DING_VOLUME_DEFAULT;   /* a fresh boot */
+    assert(muse_settings_init()==ESP_OK && muse_settings_ding_volume()==25 && ding_writes==1);
+    muse_settings_set_ding_volume(150);
+    assert(muse_settings_ding_volume()==100 && ding_value==100);
+    muse_settings_set_ding_volume(-5);
+    assert(muse_settings_ding_volume()==0 && ding_value==0);
+    return 0;
+}
+/* Interrupt by talking: off on a fresh NVS, a choice persists across reboot. */
+static int barge_notices;
+static void barge_changed(muse_setting_t what) { assert(what==MUSE_SETTING_VOICE_BARGE); ++barge_notices; }
+static int voice_barge(void) {
+    assert(muse_settings_init()==ESP_OK);
+    assert(!muse_settings_voice_barge_in() && !barge_saved && !barge_writes);
+    muse_settings_set_listener(barge_changed);
+    muse_settings_set_voice_barge_in(true);
+    assert(muse_settings_voice_barge_in() && barge_saved && barge_value==1 && barge_writes==1 && barge_notices==1);
+    atomic_store(&s_voice_barge,false);   /* a fresh boot */
+    assert(muse_settings_init()==ESP_OK && muse_settings_voice_barge_in());
+    muse_settings_set_voice_barge_in(false);
+    assert(!muse_settings_voice_barge_in() && barge_value==0 && barge_writes==2);
+    atomic_store(&s_voice_barge,true);
+    assert(muse_settings_init()==ESP_OK && !muse_settings_voice_barge_in());
+    return 0;
+}
 int main(int argc,char **argv) {
     assert(argc==2);
     if(!strcmp(argv[1],"2")) return migration();
     if(!strcmp(argv[1],"3")) return bench_volume();
+    if(!strcmp(argv[1],"4")) return ding_volume();
+    if(!strcmp(argv[1],"5")) return voice_barge();
     assert(muse_settings_init()==ESP_OK);
     assert(!muse_settings_voice_notes() && !saved && !commits);
     muse_settings_set_listener(changed);
