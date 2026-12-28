@@ -63,6 +63,7 @@ static lv_point_t s_gallery_press;
 #endif
 static lv_obj_t *s_active_tile;
 static atomic_int s_wheel_pending;   /* wheel turns queued for the LVGL task */
+static atomic_int s_wheel_flip;      /* wheel page flips queued for the LVGL task */
 #if LV_USE_SNAPSHOT
 static atomic_int s_bench_action;
 bool muse_latest_reply_bench(const char *command)
@@ -496,6 +497,33 @@ void muse_latest_reply_set_active(lv_obj_t *tile)
 #endif
 }
 
+/* Flip to the neighbouring tile page (wheel on face/settings/gallery, or
+ * at a text page's scroll edge). LVGL task only. Direction +1 = next page
+ * right, -1 = previous page left. No wrap at the ends. */
+static void wheel_flip_page(int direction)
+{
+    if (!s_active_tile) return;
+    lv_obj_t *tv = lv_obj_get_parent(s_active_tile);
+    if (!tv) return;
+    int32_t w = lv_obj_get_width(s_active_tile);
+    if (w <= 0) return;
+    int32_t want_x = lv_obj_get_x(s_active_tile) + direction * w;
+    for (uint32_t i = 0; i < lv_obj_get_child_count(tv); i++) {
+        lv_obj_t *tile = lv_obj_get_child(tv, i);
+        if (lv_obj_get_x(tile) == want_x && lv_obj_get_y(tile) == lv_obj_get_y(s_active_tile)) {
+            lv_tileview_set_tile(tv, tile, LV_ANIM_ON);
+            return;
+        }
+    }
+}
+
+bool muse_latest_reply_wheel_flip(int direction)
+{
+    if (!s_active_tile) return false;
+    atomic_fetch_add(&s_wheel_flip, direction > 0 ? 1 : -1);
+    return true;
+}
+
 bool muse_latest_reply_wheel_scroll(int direction)
 {
     lv_obj_t *scroll = NULL;
@@ -622,6 +650,9 @@ void muse_latest_reply_set_visible(bool visible)
 
 void muse_latest_reply_tick(void)
 {
+    int flip = atomic_exchange(&s_wheel_flip, 0);
+    while (flip > 0) { wheel_flip_page(1); flip--; }
+    while (flip < 0) { wheel_flip_page(-1); flip++; }
     int wheel = atomic_exchange(&s_wheel_pending, 0);
     if (wheel) {
         lv_obj_t *scroll = NULL;
@@ -630,7 +661,17 @@ void muse_latest_reply_tick(void)
         else if (s_active_tile && s_active_tile == s_history_tile) scroll = s_history_scroll;
         else if (s_active_tile && s_active_tile == s_notes_tile) scroll = s_notes_scroll;
 #endif
-        if (scroll) lv_obj_scroll_by(scroll, 0, -72 * wheel, LV_ANIM_OFF);
+        if (scroll) {
+            /* Scroll text first; at the edge a further turn flips page
+             * instead of dead-ending (wheel must move pages too). */
+            int step = wheel > 0 ? 1 : -1;
+            for (int n = wheel > 0 ? wheel : -wheel; n > 0; n--) {
+                bool at_edge = step > 0 ? lv_obj_get_scroll_bottom(scroll) <= 0
+                                        : lv_obj_get_scroll_y(scroll) <= 0;
+                if (at_edge) wheel_flip_page(step);
+                else lv_obj_scroll_by(scroll, 0, -72 * step, LV_ANIM_OFF);
+            }
+        }
     }
 #if LV_USE_SNAPSHOT
     int action = atomic_exchange(&s_bench_action, 0);

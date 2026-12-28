@@ -1989,6 +1989,10 @@ static void build_screen(void)
         muse_theme_set_style_bg_color(s_tv, lv_color_black(), 0);
         lv_obj_set_style_bg_opa(s_tv, LV_OPA_COVER, 0);
         lv_obj_set_scrollbar_mode(s_tv, LV_SCROLLBAR_MODE_OFF);
+        /* Page switching glitch: elastic/momentum overshoot + long anim
+         * tore against the face canvas redraw. Short, damped paging. */
+        lv_obj_remove_flag(s_tv, LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM);
+        lv_obj_set_style_anim_duration(s_tv, 180, 0);
         bool left_pages = s_home;   /* pages left of the face or home */
 #if CONFIG_MUSE_LATEST_REPLY
         /* The latest reply (and on the Watcher its history/notes/gallery

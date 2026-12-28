@@ -1046,6 +1046,8 @@ static void watcher_buttons(unsigned ev)
         muse_state_poke();
         if (muse_latest_reply_wheel_scroll(ev & MUSE_BTN_REVIEW_NEXT ? 1 : -1)) {
             ESP_LOGI(TAG, "wheel: scrolling page text");
+        } else if (muse_latest_reply_wheel_flip(ev & MUSE_BTN_REVIEW_NEXT ? 1 : -1)) {
+            ESP_LOGI(TAG, "wheel: flip page");
         } else if (muse_review_step(ev & MUSE_BTN_REVIEW_NEXT ? 1 : -1)) {
             char page[96];
             int at = 0, pages = 0;
