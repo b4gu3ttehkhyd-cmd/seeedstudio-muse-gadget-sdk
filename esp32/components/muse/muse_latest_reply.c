@@ -28,6 +28,7 @@
 #include "muse_state.h"
 #include "muse_ui.h"
 #include "muse_voice.h"
+#include "muse_input.h"
 #include "sdkconfig.h"
 #if CONFIG_MUSE_WATCHER_CAMERA
 #include "boards/watcher_camera.h"
@@ -53,6 +54,8 @@ static int s_scroll_w = 320, s_scroll_h = 280;
 static lv_obj_t *s_history_tile, *s_notes_tile, *s_gallery_tile;
 static lv_obj_t *s_history_scroll, *s_history_label, *s_notes_scroll, *s_notes_label;
 static lv_obj_t *s_gallery_image, *s_gallery_label;
+static lv_obj_t *s_record_btn, *s_record_label;
+static bool s_recording_note;
 static char *s_history_buf, *s_notes_buf;
 static uint32_t s_pages_revision;
 static bool s_pages_shown;         /* history/notes composed at least once */
@@ -199,6 +202,17 @@ static void new_reply_cb(lv_event_t *event)
 #if WATCHER_PAGES
 #define HISTORY_BUF_CAP (18 * 1024)
 #define NOTES_BUF_CAP (9 * 1024)
+
+static void record_note_cb(lv_event_t *event)
+{
+    (void)event;
+    s_recording_note = !s_recording_note;
+    /* Same voice-note path as holding the wheel: press starts room
+     * recording, press again stops and sends; transcript lands in Notes. */
+    muse_input_touch_talk(s_recording_note);
+    if (s_record_label) lv_label_set_text(s_record_label, s_recording_note ? "Stop & send" : "Record note");
+    muse_state_set_caption(s_recording_note ? "Recording note - tap Stop" : "Sending note");
+}
 
 static lv_obj_t *make_text_page(lv_obj_t *tileview, int col, const char *title,
                                 lv_obj_t **scroll_out, lv_obj_t **label_out, int height)
@@ -572,6 +586,15 @@ void muse_latest_reply_build(lv_obj_t *tileview, muse_latest_reply_font_t font_f
                                     &s_history_scroll, &s_history_label, height);
     s_notes_tile = make_text_page(tileview, col++, "NOTES",
                                   &s_notes_scroll, &s_notes_label, height);
+    s_record_btn = lv_btn_create(s_notes_tile);
+    lv_obj_set_size(s_record_btn, 190, 46);
+    lv_obj_align(s_record_btn, LV_ALIGN_BOTTOM_MID, 0, -height * 18 / 466);
+    muse_theme_set_style_bg_color(s_record_btn, lv_color_hex(0xa77dff), 0);
+    lv_obj_set_style_radius(s_record_btn, 23, 0);
+    lv_obj_add_event_cb(s_record_btn, record_note_cb, LV_EVENT_CLICKED, NULL);
+    s_record_label = lv_label_create(s_record_btn);
+    lv_label_set_text(s_record_label, "Record note");
+    lv_obj_center(s_record_label);
 #if CONFIG_MUSE_WATCHER_CAMERA
     s_gallery_tile = make_gallery_page(tileview, col++, height);
 #endif

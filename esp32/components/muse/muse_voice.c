@@ -979,6 +979,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
 #endif
     muse_state_set_caption(s_live ? "" : "Recording...");   /* no "Listening" text: the ring says it */
     bool heard = false, ok = true;
+    char heard_text[512] = "";
     bool gave_up = false;   /* Muse failed this note: it's kept, and goes later */
     char text[96];
     rec_stats_t st = { 0 };
@@ -1041,6 +1042,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
         while (s_live && (ev = muse_hatch_turn_event(text, sizeof(text))) != MUSE_HATCH_EV_NONE) {
             if (ev == MUSE_HATCH_EV_HEARD && text[0]) {
                 heard = true;
+                strlcpy(heard_text, text, sizeof(heard_text));
                 muse_state_set_caption("%s", text);
             } else if (ev == MUSE_HATCH_EV_ERROR) {
                 ESP_LOGW(TAG, "muse: %s", text);
@@ -1104,6 +1106,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
     if (seeded && !released) {
         muse_wakeword_turn_ended();   /* the cap or a failure ended it, not the glue */
     }
+    if (heard_text[0]) muse_notes_add(heard_text);   /* transcript saved to Notes page */
     *held = (released ? at_release : n) - pre;
 
     char tail[160];
