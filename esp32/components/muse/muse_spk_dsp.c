@@ -38,13 +38,13 @@ void muse_spk_dsp_defaults(muse_spk_dsp_cfg_t *c)
      * lower high-pass so the voice keeps its body, less makeup, and a -2 dBFS
      * limiter ceiling as the safety bound. The ceiling is not in the NVS
      * blob, so >spk.dsp tuning can never raise it past this. */
-    c->hpf_hz = 500.0f;
-    c->thr_db = -28.0f;
-    c->ratio = 4.0f;
-    c->makeup_db = 16.0f;
-    c->attack_ms = 3.0f;
-    c->release_ms = 120.0f;
-    c->ceil_db = -2.0f;
+    c->hpf_hz = 220.0f;   /* 500 Hz sounded thin/crackly */
+    c->thr_db = -24.0f;
+    c->ratio = 3.0f;
+    c->makeup_db = 10.0f;   /* +16 clipped the small amp */
+    c->attack_ms = 5.0f;
+    c->release_ms = 180.0f;
+    c->ceil_db = -3.0f;
     c->lim_release_ms = 50.0f;
     return;
 #endif
