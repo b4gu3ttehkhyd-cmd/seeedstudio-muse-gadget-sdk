@@ -1788,6 +1788,12 @@ static void post_chat(const char *text)
     }
     ESP_LOGI(TAG, "heard: \"%s\"", text);
     emit(MUSE_HATCH_EV_HEARD, text);
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+    /* The history page's user side, and the notes page's list: a heard
+     * turn is a voice note. RAM only (muse_review.h). */
+    muse_history_add_user(s_turn.review, text);
+    muse_notes_add(text);
+#endif
     send_chat(text, "text", true);
 }
 
@@ -1799,6 +1805,9 @@ static void text_begin(const char *text, bool ui_text = false)
         return;
     }
     ESP_LOGI(TAG, "typed turn: %u bytes (ui=%d)", (unsigned)strlen(text), (int)ui_text);
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+    muse_history_add_user(s_turn.review, text);
+#endif
     send_chat(text, "text", false);
     if (s_turn.phase == P_WAIT_REPLY) {
         mark(M_SENT);
@@ -1822,6 +1831,9 @@ static void text_begin(const char *text)
         return;
     }
     ESP_LOGI(TAG, "typed turn: %u bytes", (unsigned)strlen(text));
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+    muse_history_add_user(s_turn.review, text);
+#endif
     send_chat(text, "text", false);
     if (s_turn.phase == P_WAIT_REPLY) {
         mark(M_SENT);

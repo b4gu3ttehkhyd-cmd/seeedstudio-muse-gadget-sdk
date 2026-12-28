@@ -1953,7 +1953,7 @@ static void build_sound_page(lv_obj_t *tile)
 #if (CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY || CONFIG_MUSE_BOARD_SENSECAP_WATCHER) && CONFIG_MUSE_REALTIME_VOICE
     s_notes_sw = switch_row(list, "Voice notes", muse_settings_voice_notes(), on_notes_sw);
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
-    note(list, "Off: hold wheel to talk live, release to listen; tap Call or click wheel to end. On: hold wheel to send a text voice note. Applies to the next call.");
+    note(list, "Hold the wheel to record a voice note; release to send it. Tap Call for a hands-free live call, tap Call again to end it. Press the wheel while Muse speaks to interrupt.");
 #else
     note(list, "Off: hold yellow to talk live, release to listen; blue ends the call. On: hold yellow to send a voice note. Applies to the next call.");
 #endif

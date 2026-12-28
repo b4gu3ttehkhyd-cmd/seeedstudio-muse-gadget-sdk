@@ -2032,6 +2032,10 @@ static const muse_board_t s_board = {
     .panel_stack_free = muse_lcd_bands_stack_free,
     .frame_x_align = 4,
     .audio_init = audio_init,
+    /* Phase 2: replies/sounds through the speech makeup chain (muse_spk_dsp,
+     * Watcher-safe defaults + limiter ceiling there); raw codec volume alone
+     * was too quiet at max. Tune on device with >spk.dsp. */
+    .speaker_speech_chain = true,
     /* set_mic_gain's 100 (ES7243E / ES7243): the tuned gain, 30 dB, until this board's
      * 30 cm speech clip check is measured; then raised to the measured ceiling. */
     .mic_gain_speech_max_db = MUSE_MIC_GAIN_TUNED,

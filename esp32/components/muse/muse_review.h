@@ -51,6 +51,29 @@ void muse_review_close(void);
  * one, so a late reply can't bring it back. */
 void muse_review_forget(void);
 bool muse_review_active(void);
+
+/*
+ * Phase 2 pages (Watcher): a RAM-only ring of recent turns and of voice
+ * notes, in PSRAM, forgotten with the latest reply on an account change
+ * and at reboot. Nothing is written to flash. Replies land here from
+ * muse_review_store_complete(); the chat session adds the person's side
+ * (heard or typed) under the same turn identity. Caps are per entry: a
+ * longer reply is cut for history (the latest-reply page keeps 32 KiB).
+ */
+#define MUSE_HISTORY_TURNS 12
+#define MUSE_HISTORY_USER_CAP 384
+#define MUSE_HISTORY_REPLY_CAP 1024
+#define MUSE_NOTES_MAX 16
+#define MUSE_NOTE_CAP 512
+void muse_history_add_user(uint32_t turn, const char *text);
+void muse_notes_add(const char *text);
+/* Newest first: index 0 is the most recent. Either out may be NULL. */
+int muse_history_count(void);
+bool muse_history_get(int index, char *user, size_t user_cap, char *reply, size_t reply_cap);
+int muse_notes_count(void);
+bool muse_notes_get(int index, char *out, size_t cap);
+/* Bumped on every history/notes change, for the pages' refresh check. */
+uint32_t muse_history_revision(void);
 /* Copies the selected page and returns its one-based position and total. */
 bool muse_review_page(char *out, size_t cap, int *page, int *pages);
 

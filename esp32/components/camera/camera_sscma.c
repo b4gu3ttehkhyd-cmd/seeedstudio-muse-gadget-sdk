@@ -303,7 +303,8 @@ static void sscma_release(camera_frame_t *frame)
 /* ---- Stream ---- */
 
 #define STREAM_STACK 8192
-#define STREAM_FRAME_MS 1000     /* looks for a stop this often when no frame comes */
+#define STREAM_FRAME_MS 250      /* looks for a stop this often when no frame comes */
+#define STREAM_BREAK_MS 400      /* AT+BREAK's answer is a courtesy: power_down() stops it anyway */
 #define STREAM_STOP_MS 5000
 
 static camera_frame_cb_t s_on_frame;
@@ -324,7 +325,9 @@ static void stream_task(void *arg)
         }
         cJSON_Delete(event);
     }
-    request("AT+BREAK\r\n", "BREAK", REPLY_MS);
+    /* Short wait: the chip is powered down right after either way, so a
+     * slow or missing BREAK answer must not hold the screen hostage. */
+    request("AT+BREAK\r\n", "BREAK", STREAM_BREAK_MS);
     power_down();
     ESP_LOGI(TAG, "stream stopped");
     xSemaphoreGive(s_stopped);

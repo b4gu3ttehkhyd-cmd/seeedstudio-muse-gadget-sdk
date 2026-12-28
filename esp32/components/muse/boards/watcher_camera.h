@@ -17,6 +17,8 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -32,6 +34,18 @@ void watcher_camera_preview_close(void);
 /* Captures one frame for the Home Link camera.capture command. */
 bool watcher_camera_capture(char **jpeg_base64, const char **error);
 esp_err_t watcher_camera_prepare(void);
+
+/*
+ * Gallery (Phase 2): the last few photos taken on this board — preview
+ * shutter, camera.capture and photo notes all land here — kept as JPEGs
+ * in PSRAM until reboot. Nothing is written to flash.
+ */
+#define WATCHER_GALLERY_MAX 6
+int watcher_gallery_count(void);
+uint32_t watcher_gallery_revision(void);
+/* Decode photo `index` (0 = newest) to a cached native RGB565 buffer for
+ * an LVGL image. LVGL task only; the buffer is reused by the next call. */
+bool watcher_gallery_frame(int index, const uint16_t **rgb565, int *width, int *height);
 
 #ifdef __cplusplus
 }

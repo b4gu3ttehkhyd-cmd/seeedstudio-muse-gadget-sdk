@@ -46,14 +46,30 @@
  */
 
 static const char *TAG = "watcher.camera";
-static SemaphoreHandle_t s_lock;     /* s_last */
+static SemaphoreHandle_t s_lock;     /* s_last, s_pending, the gallery */
 static uint8_t *s_last;              /* the preview's newest frame, a JPEG */
 static size_t s_last_len;
 static atomic_bool s_preview_active;
 static atomic_bool s_busy;           /* a capture, or the preview starting or stopping */
+static bool s_preview_saved;         /* this preview's frame already went to the gallery */
+
+/*
+ * Preview pipeline (Phase 2): the stream task only copies each frame into
+ * the pending slot, replacing (dropping) a frame the decoder hasn't taken
+ * yet — latest frame wins, stale frames never queue. A decode task draws
+ * the pending frame; stopping bumps s_generation so a decode in flight
+ * aborts at the next MCU instead of finishing a stale frame.
+ */
+static uint8_t *s_pending;
+static size_t s_pending_len;
+static SemaphoreHandle_t s_pending_sem;
+static atomic_uint s_generation;
+static atomic_uint s_dropped;
+static bool s_decode_started;
 
 #define CAMERA_PREVIEW_SIZE 412
 #define CAMERA_JPEG_POOL 3100
+#define GALLERY_JPEG_MAX (160 * 1024)
 /* Largest block the decoder emits: a 16x16 MCU. */
 #define CAMERA_MCU_PIXELS (16 * 16)
 
@@ -73,8 +89,11 @@ static UINT jpeg_read(JDEC *jd, BYTE *buffer, UINT count)
     return count;
 }
 
+static unsigned s_draw_generation;   /* decode task: the generation being drawn */
+
 static UINT jpeg_draw(JDEC *jd, void *bitmap, JRECT *rect)
 {
+    if (atomic_load(&s_generation) != s_draw_generation) return 0;   /* stopped: abort */
     int left = rect->left;
     int top = rect->top;
     int right = rect->right > CAMERA_PREVIEW_SIZE - 1 ? CAMERA_PREVIEW_SIZE - 1 : rect->right;
@@ -103,7 +122,9 @@ static UINT jpeg_draw(JDEC *jd, void *bitmap, JRECT *rect)
 
 static void preview_draw(const uint8_t *jpeg, size_t len)
 {
-    void *pool = heap_caps_malloc(CAMERA_JPEG_POOL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    /* One pool, kept: the decode task is its only user. */
+    static void *pool;
+    if (!pool) pool = heap_caps_malloc(CAMERA_JPEG_POOL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!pool) return;
     jpeg_source_t src = { .data = jpeg, .length = len };
     JDEC jd = {0};  /* the ROM decoder doesn't clear it */
@@ -114,24 +135,189 @@ static void preview_draw(const uint8_t *jpeg, size_t len)
             jd_decomp(&jd, jpeg_draw, 0);
         }
     }
-    free(pool);
 }
 
-/* Each streamed frame: kept for a capture during the preview, and drawn. */
+/* Draws the newest pending frame; a frame replaced before this takes it
+ * was dropped, never drawn late. */
+static void decode_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        xSemaphoreTake(s_pending_sem, portMAX_DELAY);
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        uint8_t *jpeg = s_pending;
+        size_t len = s_pending_len;
+        s_pending = NULL;
+        s_pending_len = 0;
+        unsigned generation = atomic_load(&s_generation);
+        xSemaphoreGive(s_lock);
+        if (!jpeg) continue;
+        if (s_preview_active && generation == atomic_load(&s_generation)) {
+            s_draw_generation = generation;
+            preview_draw(jpeg, len);
+        }
+        free(jpeg);
+    }
+}
+
+static bool decode_start(void)
+{
+    if (s_decode_started) return true;
+    if (!s_pending_sem) s_pending_sem = xSemaphoreCreateBinary();
+    if (!s_pending_sem) return false;
+    if (xTaskCreateWithCaps(decode_task, "camera_draw", 8192, NULL, 4, NULL,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        return false;
+    }
+    s_decode_started = true;
+    return true;
+}
+
+/* Each streamed frame: kept for a capture during the preview, and handed
+ * to the decoder as the pending frame. Never decodes here, so the stream
+ * task is back reading the next frame at once. */
 static void on_frame(const camera_frame_t *frame, void *ctx)
 {
     (void)ctx;
     if (!s_preview_active) return;
     uint8_t *copy = heap_caps_malloc(frame->len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *pending = heap_caps_malloc(frame->len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (copy) memcpy(copy, frame->jpeg, frame->len);
+    if (pending) memcpy(pending, frame->jpeg, frame->len);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
     if (copy) {
-        memcpy(copy, frame->jpeg, frame->len);
-        xSemaphoreTake(s_lock, portMAX_DELAY);
         free(s_last);
         s_last = copy;
         s_last_len = frame->len;
-        xSemaphoreGive(s_lock);
     }
-    preview_draw(frame->jpeg, frame->len);
+    if (pending) {
+        if (s_pending) atomic_fetch_add(&s_dropped, 1);   /* stale: replaced undrawn */
+        free(s_pending);
+        s_pending = pending;
+        s_pending_len = frame->len;
+    }
+    xSemaphoreGive(s_lock);
+    if (pending) xSemaphoreGive(s_pending_sem);
+}
+
+/* ---- Gallery: last photos as JPEGs in PSRAM (watcher_camera.h) ---- */
+
+static uint8_t *s_gallery[WATCHER_GALLERY_MAX];
+static size_t s_gallery_len[WATCHER_GALLERY_MAX];
+static int s_gallery_count, s_gallery_head;   /* head: next slot to write */
+static atomic_uint s_gallery_revision;
+
+/* Keeps a copy of a taken photo. s_lock held (the source may be s_last). */
+static void gallery_add_locked(const uint8_t *jpeg, size_t len)
+{
+    if (!jpeg || !len || len > GALLERY_JPEG_MAX) return;
+    uint8_t *copy = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!copy) return;
+    memcpy(copy, jpeg, len);
+    free(s_gallery[s_gallery_head]);
+    s_gallery[s_gallery_head] = copy;
+    s_gallery_len[s_gallery_head] = len;
+    s_gallery_head = (s_gallery_head + 1) % WATCHER_GALLERY_MAX;
+    if (s_gallery_count < WATCHER_GALLERY_MAX) s_gallery_count++;
+    atomic_fetch_add(&s_gallery_revision, 1);
+    ESP_LOGI(TAG, "gallery: %u-byte photo kept (%d)", (unsigned)len, s_gallery_count);
+}
+
+static void gallery_add(const uint8_t *jpeg, size_t len)
+{
+    if (!s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    gallery_add_locked(jpeg, len);
+    xSemaphoreGive(s_lock);
+}
+
+int watcher_gallery_count(void)
+{
+    if (!s_lock) return 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int count = s_gallery_count;
+    xSemaphoreGive(s_lock);
+    return count;
+}
+
+uint32_t watcher_gallery_revision(void)
+{
+    return atomic_load(&s_gallery_revision);
+}
+
+/* The gallery decode target: one cached RGB565 frame, LVGL task only. */
+static uint16_t *s_gallery_rgb;
+static int s_gallery_rgb_w, s_gallery_rgb_h;
+static uint8_t *s_gallery_src;
+static size_t s_gallery_src_len;
+static int s_gallery_scale;
+
+static UINT gallery_draw(JDEC *jd, void *bitmap, JRECT *rect)
+{
+    (void)jd;
+    int w = rect->right - rect->left + 1, h = rect->bottom - rect->top + 1;
+    const uint8_t *rgb = bitmap;
+    for (int y = 0; y < h; y++) {
+        int dy = rect->top + y;
+        if (dy >= s_gallery_rgb_h) break;
+        for (int x = 0; x < w; x++) {
+            int dx = rect->left + x;
+            if (dx >= s_gallery_rgb_w) break;
+            size_t si = ((size_t)y * w + x) * 3;
+            s_gallery_rgb[(size_t)dy * s_gallery_rgb_w + dx] =
+                (uint16_t)(((rgb[si] & 0xF8) << 8) | ((rgb[si + 1] & 0xFC) << 3) | (rgb[si + 2] >> 3));
+        }
+    }
+    return 1;
+}
+
+bool watcher_gallery_frame(int index, const uint16_t **rgb565, int *width, int *height)
+{
+    if (index < 0 || !s_lock) return false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool ok = index < s_gallery_count;
+    const uint8_t *jpeg = NULL;
+    size_t len = 0;
+    if (ok) {
+        int slot = (s_gallery_head + WATCHER_GALLERY_MAX - 1 - index) % WATCHER_GALLERY_MAX;
+        jpeg = s_gallery[slot];
+        len = s_gallery_len[slot];
+    }
+    /* Copy out under the lock: a new photo may recycle the slot while the
+     * LVGL task decodes. */
+    uint8_t *copy = ok ? heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : NULL;
+    if (copy) memcpy(copy, jpeg, len);
+    xSemaphoreGive(s_lock);
+    if (!copy) return false;
+    free(s_gallery_src);
+    s_gallery_src = copy;
+    s_gallery_src_len = len;
+
+    static void *pool;
+    if (!pool) pool = heap_caps_malloc(CAMERA_JPEG_POOL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!pool) return false;
+    jpeg_source_t src = { .data = s_gallery_src, .length = s_gallery_src_len };
+    JDEC jd = {0};
+    if (jd_prepare(&jd, jpeg_read, pool, CAMERA_JPEG_POOL, &src) != JDR_OK) return false;
+    /* A 640x480 still halves to 320x240; a 416 preview draws as-is. */
+    s_gallery_scale = jd.width > CAMERA_PREVIEW_SIZE || jd.height > CAMERA_PREVIEW_SIZE ? 1 : 0;
+    int w = jd.width >> s_gallery_scale, h = jd.height >> s_gallery_scale;
+    if (w > CAMERA_PREVIEW_SIZE) w = CAMERA_PREVIEW_SIZE;
+    if (h > CAMERA_PREVIEW_SIZE) h = CAMERA_PREVIEW_SIZE;
+    if (w != s_gallery_rgb_w || h != s_gallery_rgb_h || !s_gallery_rgb) {
+        free(s_gallery_rgb);
+        s_gallery_rgb = heap_caps_malloc((size_t)w * h * sizeof(uint16_t),
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_gallery_rgb_w = s_gallery_rgb ? w : 0;
+        s_gallery_rgb_h = s_gallery_rgb ? h : 0;
+        if (!s_gallery_rgb) return false;
+    }
+    memset(s_gallery_rgb, 0, (size_t)w * h * sizeof(uint16_t));
+    if (jd_decomp(&jd, gallery_draw, (BYTE)s_gallery_scale) != JDR_OK) return false;
+    *rgb565 = s_gallery_rgb;
+    *width = w;
+    *height = h;
+    return true;
 }
 
 esp_err_t watcher_camera_prepare(void)
@@ -160,6 +346,15 @@ static bool capture_frame(char **jpeg_base64, const char **error)
         *jpeg_base64 = s_last ? to_base64(s_last, s_last_len) : NULL;
         bool had = s_last != NULL;
         xSemaphoreGive(s_lock);
+        if (*jpeg_base64) {
+            /* Also the gallery's; the shutter-stop won't add it twice.
+             * s_last may have moved on since the base64 copy: keep the
+             * newest frame, which is the one on screen now. */
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            gallery_add_locked(s_last, s_last_len);
+            s_preview_saved = true;
+            xSemaphoreGive(s_lock);
+        }
         *error = !had ? "no camera frame yet" : *jpeg_base64 ? NULL : "camera memory allocation failed";
         return *jpeg_base64 != NULL;
     }
@@ -173,6 +368,7 @@ static bool capture_frame(char **jpeg_base64, const char **error)
         return false;
     }
     *jpeg_base64 = to_base64(frame.jpeg, frame.len);
+    if (*jpeg_base64) gallery_add(frame.jpeg, frame.len);   /* photo notes land here too */
     camera_release(&frame);
     *error = *jpeg_base64 ? NULL : "camera memory allocation failed";
     return *jpeg_base64 != NULL;
@@ -195,10 +391,44 @@ bool watcher_camera_capture(char **jpeg_base64, const char **error)
     return ok;
 }
 
+/* Stops the preview now: the generation bump aborts a decode in flight and
+ * the pending frame is dropped, so the face is back without waiting for a
+ * stale frame to finish drawing. `keep_photo`: the shutter — the newest
+ * frame goes to the gallery (once). Returns whether a frame existed. */
+static bool preview_stop(bool keep_photo)
+{
+    s_preview_active = false;
+    atomic_fetch_add(&s_generation, 1);
+    camera_stream_stop();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool have_frame = s_last != NULL;
+    if (keep_photo && have_frame && !s_preview_saved) {
+        gallery_add_locked(s_last, s_last_len);
+    }
+    free(s_last);
+    s_last = NULL;
+    s_last_len = 0;
+    free(s_pending);
+    s_pending = NULL;
+    s_pending_len = 0;
+    xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "preview stopped, %u stale frames dropped", atomic_load(&s_dropped));
+    return have_frame;
+}
+
 static void preview_toggle_task(void *arg)
 {
     (void)arg;
     if (!s_preview_active) {
+        if (!decode_start()) {
+            muse_state_set_caption("CAMERA MEMORY ERROR");
+            atomic_store(&s_busy, false);
+            vTaskDeleteWithCaps(NULL);
+            return;
+        }
+        atomic_fetch_add(&s_generation, 1);
+        atomic_store(&s_dropped, 0);
+        s_preview_saved = false;
         /* The view first, so the stream's first frames land on it. */
         s_preview_active = true;
         muse_state_set_caption("LIVE VIEW • TAP IMAGE TO TAKE PHOTO");
@@ -215,13 +445,7 @@ static void preview_toggle_task(void *arg)
             muse_state_set_caption(err == ESP_ERR_TIMEOUT ? "HIMAX CAMERA NOT READY" : "CAMERA PREVIEW FAILED");
         }
     } else {
-        s_preview_active = false;
-        camera_stream_stop();
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        bool have_frame = s_last != NULL;
-        free(s_last);
-        s_last = NULL;
-        xSemaphoreGive(s_lock);
+        bool have_frame = preview_stop(true);
         muse_ui_camera_hint(false);
         muse_state_set_caption(have_frame ? "PHOTO CAPTURED" : "NO CAMERA FRAME • TRY AGAIN");
     }
@@ -237,12 +461,7 @@ bool watcher_camera_preview_active(void)
 void watcher_camera_preview_close(void)
 {
     if (!s_preview_active || atomic_exchange(&s_busy, true)) return;
-    s_preview_active = false;
-    camera_stream_stop();   /* no frame draws after this */
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    free(s_last);
-    s_last = NULL;
-    xSemaphoreGive(s_lock);
+    preview_stop(false);   /* a decode in flight aborts at the next MCU */
     muse_ui_camera_hint(false);
     muse_ui_image_hide();
     atomic_store(&s_busy, false);

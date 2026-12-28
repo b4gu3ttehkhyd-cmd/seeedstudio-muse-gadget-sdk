@@ -22,6 +22,7 @@
 #include <string.h>
 
 #ifdef ESP_PLATFORM
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "nvs.h"   /* the settings persist (>spk.dsp) */
 #endif
@@ -32,6 +33,21 @@
 
 void muse_spk_dsp_defaults(muse_spk_dsp_cfg_t *c)
 {
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    /* Watcher (Phase 2, unmeasured amp): gentler than the Mosaico tuning --
+     * lower high-pass so the voice keeps its body, less makeup, and a -2 dBFS
+     * limiter ceiling as the safety bound. The ceiling is not in the NVS
+     * blob, so >spk.dsp tuning can never raise it past this. */
+    c->hpf_hz = 500.0f;
+    c->thr_db = -28.0f;
+    c->ratio = 4.0f;
+    c->makeup_db = 16.0f;
+    c->attack_ms = 3.0f;
+    c->release_ms = 120.0f;
+    c->ceil_db = -2.0f;
+    c->lim_release_ms = 50.0f;
+    return;
+#endif
     c->hpf_hz = 700.0f;
     /* On the Mosaico, speech-shaped noise
      * at -20 dBFS RMS, volume 100: 64.7 dBA clean (GR 7 dB, limiter on 10 % of

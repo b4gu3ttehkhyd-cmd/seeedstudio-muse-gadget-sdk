@@ -1015,9 +1015,19 @@ static void watcher_buttons(unsigned ev)
     } else if (action == MUSE_WHEEL_SLEEP) {
         muse_review_close();
 #if CONFIG_MUSE_REALTIME_VOICE
-        if (muse_voice_in_call() || atomic_load(&s_call_pending)) {
+        if (muse_voice_in_call()) {
+            /* Wheel click in a live call interrupts Muse's speech; it never
+             * ends the call (Phase 2 -- ending is the Call pill only). The
+             * voice task takes the DOWN as the interrupt; the UP is ignored
+             * in a hands-free call. */
             muse_state_poke();
-            post(MUSE_PTT_END_CALL, false);
+            post(MUSE_PTT_DOWN, false);
+            post(MUSE_PTT_UP, false);
+            return;
+        }
+        if (atomic_load(&s_call_pending)) {
+            muse_state_poke();
+            post(MUSE_PTT_END_CALL, false);   /* a call still starting: cancel it */
             return;
         }
 #endif
@@ -1035,7 +1045,13 @@ static void watcher_buttons(unsigned ev)
         set_asleep(false, "wheel review");
         muse_state_poke();
         if (muse_review_step(ev & MUSE_BTN_REVIEW_NEXT ? 1 : -1)) {
-            ESP_LOGI(TAG, "wheel: reviewing reply");
+            char page[96];
+            int at = 0, pages = 0;
+            if (muse_review_page(page, sizeof(page), &at, &pages)) {
+                ESP_LOGI(TAG, "wheel: reply page %d/%d", at, pages);
+            } else {
+                ESP_LOGI(TAG, "wheel: reviewing reply");
+            }
         } else if (muse_state_mode(NULL) == MUSE_MODE_IDLE) {
             muse_state_set_caption("No reply yet");   /* not over an error or a turn's caption */
         }

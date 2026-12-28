@@ -213,7 +213,7 @@ static void tile_changed_cb(lv_event_t *e)
     lv_obj_t *tv = lv_event_get_target(e);
     s_face_active = (lv_tileview_get_tile_active(tv) == s_face);
 #if CONFIG_MUSE_LATEST_REPLY
-    muse_latest_reply_set_visible(lv_tileview_get_tile_active(tv) == muse_latest_reply_tile());
+    muse_latest_reply_set_active(lv_tileview_get_tile_active(tv));
 #endif
 }
 
@@ -248,9 +248,10 @@ bool muse_ui_volume_swiping(void)
 }
 static lv_obj_t *s_settings;
 static lv_obj_t *s_status;     /* the Status page, one swipe right of the home */
-/* Page dots, at most: the latest reply (CONFIG_MUSE_LATEST_REPLY), Status
- * (the v1.0 home), the face or home, Settings; s_ndots of them are made. */
-#define PAGE_DOTS 4
+/* Page dots, at most: the Watcher pages and latest reply
+ * (CONFIG_MUSE_LATEST_REPLY), Status (the v1.0 home), the face or home,
+ * Settings; s_ndots of them are made. */
+#define PAGE_DOTS 7
 static lv_obj_t *s_dots[PAGE_DOTS];
 static int s_ndots;
 /* The v1.0 home: the reference layout on every full-layout touch
@@ -1990,14 +1991,16 @@ static void build_screen(void)
         lv_obj_set_scrollbar_mode(s_tv, LV_SCROLLBAR_MODE_OFF);
         bool left_pages = s_home;   /* pages left of the face or home */
 #if CONFIG_MUSE_LATEST_REPLY
-        /* The latest reply first (column 0, muse_latest_reply.c); on the v1.0
-         * home, Status between it and the home. */
+        /* The latest reply (and on the Watcher its history/notes/gallery
+         * pages) first (muse_latest_reply.c); on the v1.0 home, Status
+         * between them and the home. */
         muse_latest_reply_build(s_tv, caption_font_for);
         left_pages = true;
+        int left = muse_latest_reply_left_pages();
         if (s_home) {
-            s_status = lv_tileview_add_tile(s_tv, 1, 0, LV_DIR_HOR);
+            s_status = lv_tileview_add_tile(s_tv, left, 0, LV_DIR_HOR);
         }
-        s_face = lv_tileview_add_tile(s_tv, s_home ? 2 : 1, 0, LV_DIR_HOR);
+        s_face = lv_tileview_add_tile(s_tv, left + (s_home ? 1 : 0), 0, LV_DIR_HOR);
 #else
         if (s_home) {
             /* Status <- swipe right - home - swipe left -> Settings. */
@@ -2018,7 +2021,9 @@ static void build_screen(void)
         muse_theme_set_style_bg_color(s_face, lv_color_black(), 0);
         lv_obj_set_style_bg_opa(s_face, LV_OPA_COVER, 0);
 #if CONFIG_MUSE_LATEST_REPLY
-        s_settings = lv_tileview_add_tile(s_tv, s_home ? 3 : 2, 0, LV_DIR_LEFT);
+        s_settings = lv_tileview_add_tile(s_tv,
+                                          muse_latest_reply_left_pages() + (s_home ? 2 : 1),
+                                          0, LV_DIR_LEFT);
 #else
         s_settings = lv_tileview_add_tile(s_tv, s_home ? 2 : 1, 0, LV_DIR_LEFT);
 #endif
@@ -2324,10 +2329,18 @@ static void build_screen(void)
 static void on_cover_event(lv_event_t *e)
 {
     if (lv_event_get_code(e) == LV_EVENT_PRESSED) {
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        /* Press-only wake (Phase 2 slice G): screen touch must not wake
+         * the Watcher; the wheel press does (muse_input.c). The cover
+         * stays up and swallows the tap. Rolling-the-wheel wake is in
+         * muse_input.c / the board file, the other lane's hook. */
+        return;
+#else
         /* Wake on touch; keep the (now clear) cover until release so the tap
          * doesn't land on whatever is underneath. */
         muse_state_set_asleep(false);
         lv_obj_set_style_bg_opa(s_cover, LV_OPA_TRANSP, 0);
+#endif
     } else if (!muse_state_asleep()) {
         lv_obj_add_flag(s_cover, LV_OBJ_FLAG_HIDDEN);
     }
@@ -2834,10 +2847,11 @@ static void build_overlays(void)
     build_volume_hint();
 
     /* Page dots: Status, home, Settings on the v1.0 home; else face, Settings;
-     * the latest reply's first (CONFIG_MUSE_LATEST_REPLY). Sized and placed
-     * 8 px on a 20 px pitch at 466. */
+     * the latest reply's (and the Watcher pages') first
+     * (CONFIG_MUSE_LATEST_REPLY). Sized and placed 8 px on a 20 px pitch
+     * at 466. */
 #if CONFIG_MUSE_LATEST_REPLY
-    const int latest = 1;
+    const int latest = muse_latest_reply_left_pages();
 #else
     const int latest = 0;
 #endif
@@ -3164,7 +3178,13 @@ static void update_card_wake(void)
 
 static void update_chrome(float now)
 {
-    muse_options_ui_tick(face_shown() && !muse_voice_in_call() && !s_image_dsc.data &&
+    /* The tappable-options overlay (top layer) stays available over the
+     * face and over the reading pages, above captions and camera alike. */
+    bool options_page = face_shown();
+#if CONFIG_MUSE_LATEST_REPLY
+    if (s_tv) options_page = options_page || muse_latest_reply_is_page(lv_tileview_get_tile_active(s_tv));
+#endif
+    muse_options_ui_tick(options_page && !muse_voice_in_call() && !s_image_dsc.data &&
                          muse_state_mode(NULL) != MUSE_MODE_LISTENING &&
                          lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN));
     if (now < s_next_settings_tick) {
@@ -3186,8 +3206,12 @@ static void update_chrome(float now)
         s_swipe_enabled = (!page || !subpage) && !muse_home_holding() && !call && !locked;
         update_tileview_swipe();   /* nor while the screen mic, a volume swipe or a toggled note holds it */
         int dot = page ? s_ndots - 1 : active == s_face ? s_ndots - 2 : active == s_status ? s_ndots - 3 : 0;
+#if CONFIG_MUSE_LATEST_REPLY
+        int page_dot = muse_latest_reply_dot(active);
+        if (page_dot >= 0) dot = page_dot;
+#endif
         bool bench = muse_home_bench_shown();   /* the "Bench" mark takes their place */
-        int shown = dot * 2 + (page && subpage) + (locked ? 8 : 0) + (bench ? 16 : 0);
+        int shown = dot * 4 + (page && subpage) + (locked ? 32 : 0) + (bench ? 64 : 0);
         if (shown != s_shown_page) {
             for (int i = 0; i < s_ndots; i++) {
                 muse_theme_set_style_bg_color(s_dots[i], lv_color_hex(i == dot ? COLOR_DOT_ON : COLOR_DOT_OFF), 0);
@@ -3207,7 +3231,7 @@ static void update_chrome(float now)
          * the latest reply is a page to read, not a menu: it stays. */
         bool reading = false;
 #if CONFIG_MUSE_LATEST_REPLY
-        reading = active == muse_latest_reply_tile();
+        reading = muse_latest_reply_is_page(active);
 #endif
         if (active != s_face && !reading && ui_inactive_ms() > MENU_IDLE_CLOSE_MS) {
             muse_settings_ui_go_home();
@@ -4001,8 +4025,8 @@ void muse_ui_page_name(char *buf, size_t n)
     } else if (s_status && lv_tileview_get_tile_active(s_tv) == s_status) {
         strlcpy(buf, "status", n);
 #if CONFIG_MUSE_LATEST_REPLY
-    } else if (lv_tileview_get_tile_active(s_tv) == muse_latest_reply_tile()) {
-        strlcpy(buf, "latest_reply", n);
+    } else if (muse_latest_reply_page_name(lv_tileview_get_tile_active(s_tv))) {
+        strlcpy(buf, muse_latest_reply_page_name(lv_tileview_get_tile_active(s_tv)), n);
 #endif
     } else if (lv_tileview_get_tile_active(s_tv) != s_settings) {
         strlcpy(buf, "face", n);
@@ -4482,6 +4506,10 @@ void muse_ui_goto(const char *page)
     lv_display_trigger_activity(NULL);   /* counts as a touch for the menu's 30 s close */
     if (!strcmp(page, "status") && s_status) {
         lv_tileview_set_tile(s_tv, s_status, LV_ANIM_OFF);
+#if CONFIG_MUSE_LATEST_REPLY
+    } else if (muse_latest_reply_goto(page)) {
+        /* history / notes / gallery / latest_reply */
+#endif
     } else if (!strncmp(page, "settings", 8)) {
         lv_tileview_set_tile(s_tv, s_settings, LV_ANIM_OFF);
         muse_settings_ui_go_home();

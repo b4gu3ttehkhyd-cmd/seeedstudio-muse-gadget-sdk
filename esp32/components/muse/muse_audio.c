@@ -241,9 +241,13 @@ static void speech_chain_init(void)
         memset(s_chain, 0, sizeof(*s_chain));
     }
     bool on;
-    muse_spk_dsp_config(NULL, &on, NULL);
-    ESP_LOGI(TAG, "speaker speech chain %s%s", on ? "on" : "off (>spk.dsp)",
-             s_chain ? "" : " (no memory: the device's sounds unchained)");
+    muse_spk_dsp_cfg_t cfg;
+    muse_spk_dsp_config(&cfg, &on, NULL);
+    ESP_LOGI(TAG, "speaker speech chain %s%s (hpf %.0f Hz, thr %.0f dB, %.0f:1, makeup +%.0f dB, ceil %.0f dBFS)",
+             on ? "on" : "off (>spk.dsp)",
+             s_chain ? "" : " (no memory: the device's sounds unchained)",
+             (double)cfg.hpf_hz, (double)cfg.thr_db, (double)cfg.ratio,
+             (double)cfg.makeup_db, (double)cfg.ceil_db);
 }
 
 static esp_err_t read_input(size_t frames)

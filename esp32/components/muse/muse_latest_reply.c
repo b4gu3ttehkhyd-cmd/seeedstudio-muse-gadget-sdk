@@ -28,6 +28,18 @@
 #include "muse_review.h"
 #include "muse_text.h"
 #include "muse_ui.h"
+#include "sdkconfig.h"
+#if CONFIG_MUSE_WATCHER_CAMERA
+#include "boards/watcher_camera.h"
+#endif
+
+/* The Watcher's extra pages (history, notes, gallery) left of the latest
+ * reply; other boards keep the single latest-reply tile. */
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+#define WATCHER_PAGES 1
+#else
+#define WATCHER_PAGES 0
+#endif
 
 static lv_obj_t *s_tile, *s_scroll, *s_label, *s_new, *s_previous_label;
 static char *s_display, *s_previous_display;
@@ -36,6 +48,20 @@ static bool s_visible;
 static uint32_t s_revision;
 static uint32_t s_epoch;   /* the account the copy shown is from (muse_review_snapshot_t.epoch) */
 static muse_latest_reply_font_t s_font_for;
+static int s_scroll_w = 320, s_scroll_h = 280;
+#if WATCHER_PAGES
+static lv_obj_t *s_history_tile, *s_notes_tile, *s_gallery_tile;
+static lv_obj_t *s_history_scroll, *s_history_label, *s_notes_scroll, *s_notes_label;
+static lv_obj_t *s_gallery_image, *s_gallery_label;
+static char *s_history_buf, *s_notes_buf;
+static uint32_t s_pages_revision;
+static bool s_pages_shown;         /* history/notes composed at least once */
+static int s_gallery_index;
+static uint32_t s_gallery_revision;
+static lv_image_dsc_t s_gallery_dsc;
+static lv_point_t s_gallery_press;
+#endif
+static lv_obj_t *s_active_tile;
 #if LV_USE_SNAPSHOT
 static atomic_int s_bench_action;
 bool muse_latest_reply_bench(const char *command)
@@ -142,7 +168,7 @@ static void new_reply_cb(lv_event_t *event)
      * amount, so tapping doesn't jump the text under the reader's finger.
      * Scrolling to zero then brings the new answer into view naturally. */
     s_label = lv_label_create(s_scroll);
-    lv_obj_set_width(s_label, 308);
+    lv_obj_set_width(s_label, s_scroll_w - 12);
     lv_label_set_long_mode(s_label, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_font(s_label, s_font_for(s_display), 0);
     muse_theme_set_style_text_color(s_label, lv_color_hex(0xd8d2ff), 0);
@@ -168,10 +194,309 @@ static void new_reply_cb(lv_event_t *event)
     lv_anim_start(&animation);
 }
 
+#if WATCHER_PAGES
+#define HISTORY_BUF_CAP (18 * 1024)
+#define NOTES_BUF_CAP (9 * 1024)
+
+static lv_obj_t *make_text_page(lv_obj_t *tileview, int col, const char *title,
+                                lv_obj_t **scroll_out, lv_obj_t **label_out, int height)
+{
+    lv_obj_t *tile = lv_tileview_add_tile(tileview, col, 0, col == 0 ? LV_DIR_RIGHT : LV_DIR_HOR);
+    muse_theme_set_style_bg_color(tile, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(tile, LV_OPA_COVER, 0);
+    lv_obj_set_scrollbar_mode(tile, LV_SCROLLBAR_MODE_OFF);
+
+    lv_obj_t *heading = lv_label_create(tile);
+    lv_label_set_text(heading, muse_lang_menu(title));
+    lv_obj_set_style_text_font(heading, muse_lang_label_font(lv_label_get_text(heading), &lv_font_unscii_16), 0);
+    muse_theme_set_style_text_color(heading, lv_color_hex(0x8b84a8), 0);
+    lv_obj_align(heading, LV_ALIGN_TOP_MID, 0, height * 55 / 466);
+
+    lv_obj_t *scroll = lv_obj_create(tile);
+    lv_obj_remove_style_all(scroll);
+    lv_obj_set_size(scroll, s_scroll_w, s_scroll_h);
+    lv_obj_align(scroll, LV_ALIGN_TOP_MID, 0, height * 106 / 466);
+    lv_obj_set_scroll_dir(scroll, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(scroll, LV_SCROLLBAR_MODE_ACTIVE);
+    lv_obj_remove_flag(scroll, LV_OBJ_FLAG_SCROLL_ELASTIC);
+    lv_obj_set_style_pad_all(scroll, 4, 0);
+    muse_theme_set_style_bg_color(scroll, lv_color_hex(0x8b84a8), LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(scroll, LV_OPA_COVER, LV_PART_SCROLLBAR);
+    lv_obj_set_style_width(scroll, 2, LV_PART_SCROLLBAR);
+
+    lv_obj_t *label = lv_label_create(scroll);
+    lv_obj_set_width(label, s_scroll_w - 12);
+    lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+    muse_theme_set_style_text_color(label, lv_color_hex(0xd8d2ff), 0);
+    lv_obj_set_style_text_line_space(label, 6, 0);
+    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_remove_flag(label, LV_OBJ_FLAG_CLICKABLE);
+    *scroll_out = scroll;
+    *label_out = label;
+    return tile;
+}
+
+static void refresh_history(void)
+{
+    if (!s_history_buf) {
+        s_history_buf = heap_caps_malloc(HISTORY_BUF_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_history_buf) return;
+    }
+    char *buf = s_history_buf;
+    buf[0] = '\0';
+    int count = muse_history_count();
+    if (!count) {
+        strlcpy(buf, "No chats yet.\n\nHold the wheel and talk, then swipe back here.", HISTORY_BUF_CAP);
+    }
+    static char *user, *reply;   /* PSRAM scratch, LVGL task only */
+    if (!user) user = heap_caps_malloc(MUSE_HISTORY_USER_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!reply) reply = heap_caps_malloc(MUSE_HISTORY_REPLY_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!user || !reply) return;
+    for (int i = 0; i < count; i++) {
+        if (!muse_history_get(i, user, MUSE_HISTORY_USER_CAP, reply, MUSE_HISTORY_REPLY_CAP)) break;
+        if (user[0]) {
+            strlcat(buf, "You: ", HISTORY_BUF_CAP);
+            strlcat(buf, user, HISTORY_BUF_CAP);
+            strlcat(buf, "\n", HISTORY_BUF_CAP);
+        }
+        if (reply[0]) {
+            strlcat(buf, "Muse: ", HISTORY_BUF_CAP);
+            strlcat(buf, reply, HISTORY_BUF_CAP);
+            strlcat(buf, "\n", HISTORY_BUF_CAP);
+        }
+        if (i + 1 < count) strlcat(buf, "\n", HISTORY_BUF_CAP);
+    }
+    muse_text_strip_markdown(buf, 0);
+    muse_text_to_caption(buf, HISTORY_BUF_CAP);
+    int y = lv_obj_get_scroll_y(s_history_scroll);
+    lv_obj_set_style_text_font(s_history_label, s_font_for(buf), 0);
+    lv_label_set_text_static(s_history_label, buf);
+    lv_obj_update_layout(s_history_scroll);
+    lv_obj_scroll_to_y(s_history_scroll, y, LV_ANIM_OFF);
+}
+
+static void refresh_notes(void)
+{
+    if (!s_notes_buf) {
+        s_notes_buf = heap_caps_malloc(NOTES_BUF_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_notes_buf) return;
+    }
+    char *buf = s_notes_buf;
+    buf[0] = '\0';
+    int count = muse_notes_count();
+    if (!count) {
+        strlcpy(buf, "No voice notes yet.\n\nNotes you speak are listed here, newest first.", NOTES_BUF_CAP);
+    }
+    static char *note;   /* PSRAM scratch, LVGL task only */
+    if (!note) note = heap_caps_malloc(MUSE_NOTE_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!note) return;
+    for (int i = 0; i < count; i++) {
+        if (!muse_notes_get(i, note, MUSE_NOTE_CAP)) break;
+        strlcat(buf, "- ", NOTES_BUF_CAP);
+        strlcat(buf, note, NOTES_BUF_CAP);
+        strlcat(buf, "\n\n", NOTES_BUF_CAP);
+    }
+    muse_text_to_caption(buf, NOTES_BUF_CAP);
+    int y = lv_obj_get_scroll_y(s_notes_scroll);
+    lv_obj_set_style_text_font(s_notes_label, s_font_for(buf), 0);
+    lv_label_set_text_static(s_notes_label, buf);
+    lv_obj_update_layout(s_notes_scroll);
+    lv_obj_scroll_to_y(s_notes_scroll, y, LV_ANIM_OFF);
+}
+
+#if CONFIG_MUSE_WATCHER_CAMERA
+static void refresh_gallery(void)
+{
+    int count = watcher_gallery_count();
+    s_gallery_revision = watcher_gallery_revision();
+    if (!count) {
+        lv_obj_add_flag(s_gallery_image, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(s_gallery_label, "No photos yet.\nTake one with the camera.");
+        return;
+    }
+    if (s_gallery_index >= count) s_gallery_index = 0;
+    const uint16_t *rgb = NULL;
+    int w = 0, h = 0;
+    if (!watcher_gallery_frame(s_gallery_index, &rgb, &w, &h)) {
+        lv_obj_add_flag(s_gallery_image, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(s_gallery_label, "Photo unavailable");
+        return;
+    }
+    s_gallery_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    s_gallery_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+    s_gallery_dsc.header.w = w;
+    s_gallery_dsc.header.h = h;
+    s_gallery_dsc.header.stride = w * sizeof(uint16_t);
+    s_gallery_dsc.data_size = (size_t)w * h * sizeof(uint16_t);
+    s_gallery_dsc.data = (const uint8_t *)rgb;
+    lv_image_set_src(s_gallery_image, &s_gallery_dsc);
+    lv_obj_remove_flag(s_gallery_image, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_center(s_gallery_image);
+    lv_label_set_text_fmt(s_gallery_label, "%d / %d   tap for next", s_gallery_index + 1, count);
+}
+
+static void gallery_tap_cb(lv_event_t *event)
+{
+    lv_indev_t *input = lv_event_get_indev(event);
+    if (lv_event_get_code(event) == LV_EVENT_PRESSED) {
+        if (input) lv_indev_get_point(input, &s_gallery_press);
+        return;
+    }
+    if (lv_event_get_code(event) != LV_EVENT_CLICKED || !input) return;
+    lv_point_t point;
+    lv_indev_get_point(input, &point);
+    int dx = point.x - s_gallery_press.x, dy = point.y - s_gallery_press.y;
+    if (dx * dx + dy * dy > 100) return;   /* a swipe to another page, not a tap */
+    int count = watcher_gallery_count();
+    if (count > 1) {
+        s_gallery_index = (s_gallery_index + 1) % count;
+        refresh_gallery();
+    }
+}
+
+static lv_obj_t *make_gallery_page(lv_obj_t *tileview, int col, int height)
+{
+    lv_obj_t *tile = lv_tileview_add_tile(tileview, col, 0, LV_DIR_HOR);
+    muse_theme_set_style_bg_color(tile, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(tile, LV_OPA_COVER, 0);
+    lv_obj_set_scrollbar_mode(tile, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_event_cb(tile, gallery_tap_cb, LV_EVENT_ALL, NULL);
+
+    s_gallery_image = lv_image_create(tile);
+    lv_obj_remove_flag(s_gallery_image, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_gallery_image, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_center(s_gallery_image);
+
+    lv_obj_t *heading = lv_label_create(tile);
+    lv_label_set_text(heading, muse_lang_menu("GALLERY"));
+    lv_obj_set_style_text_font(heading, muse_lang_label_font(lv_label_get_text(heading), &lv_font_unscii_16), 0);
+    muse_theme_set_style_text_color(heading, lv_color_hex(0x8b84a8), 0);
+    lv_obj_align(heading, LV_ALIGN_TOP_MID, 0, height * 55 / 466);
+
+    s_gallery_label = lv_label_create(tile);
+    lv_obj_set_width(s_gallery_label, s_scroll_w);
+    lv_label_set_long_mode(s_gallery_label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(s_gallery_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_gallery_label, s_font_for("No photos yet."), 0);
+    muse_theme_set_style_text_color(s_gallery_label, lv_color_hex(0xd8d2ff), 0);
+    lv_obj_align(s_gallery_label, LV_ALIGN_BOTTOM_MID, 0, -height * 64 / 466);
+    return tile;
+}
+#endif /* CONFIG_MUSE_WATCHER_CAMERA */
+#endif /* WATCHER_PAGES */
+
+int muse_latest_reply_left_pages(void)
+{
+#if WATCHER_PAGES && CONFIG_MUSE_WATCHER_CAMERA
+    return 4;   /* history, notes, gallery, latest reply */
+#elif WATCHER_PAGES
+    return 3;   /* history, notes, latest reply */
+#else
+    return 1;
+#endif
+}
+
+bool muse_latest_reply_is_page(lv_obj_t *tile)
+{
+    if (!tile) return false;
+    if (tile == s_tile) return true;
+#if WATCHER_PAGES
+    return tile == s_history_tile || tile == s_notes_tile || tile == s_gallery_tile;
+#else
+    return false;
+#endif
+}
+
+int muse_latest_reply_dot(lv_obj_t *tile)
+{
+#if WATCHER_PAGES
+    if (tile && tile == s_history_tile) return 0;
+    if (tile && tile == s_notes_tile) return 1;
+#if CONFIG_MUSE_WATCHER_CAMERA
+    if (tile && tile == s_gallery_tile) return 2;
+    if (tile && tile == s_tile) return 3;
+#else
+    if (tile && tile == s_tile) return 2;
+#endif
+    return -1;
+#else
+    return tile && tile == s_tile ? 0 : -1;
+#endif
+}
+
+const char *muse_latest_reply_page_name(lv_obj_t *tile)
+{
+    if (!tile) return NULL;
+#if WATCHER_PAGES
+    if (tile == s_history_tile) return "history";
+    if (tile == s_notes_tile) return "notes";
+    if (tile == s_gallery_tile) return "gallery";
+#endif
+    if (tile == s_tile) return "latest_reply";
+    return NULL;
+}
+
+void muse_latest_reply_set_active(lv_obj_t *tile)
+{
+    s_active_tile = tile;
+    muse_latest_reply_set_visible(tile == s_tile);
+#if WATCHER_PAGES
+    if ((tile == s_history_tile || tile == s_notes_tile)
+        && (!s_pages_shown || muse_history_revision() != s_pages_revision)) {
+        refresh_history();
+        refresh_notes();
+        s_pages_revision = muse_history_revision();
+        s_pages_shown = true;
+    }
+#if CONFIG_MUSE_WATCHER_CAMERA
+    if (tile == s_gallery_tile && watcher_gallery_revision() != s_gallery_revision) {
+        s_gallery_index = 0;   /* a new photo is the one to show */
+        refresh_gallery();
+    }
+#endif
+#endif
+}
+
+bool muse_latest_reply_goto(const char *page)
+{
+    lv_obj_t *tile = NULL;
+#if WATCHER_PAGES
+    if (!strcmp(page, "history")) tile = s_history_tile;
+    else if (!strcmp(page, "notes")) tile = s_notes_tile;
+    else if (!strcmp(page, "gallery")) tile = s_gallery_tile;
+    else
+#endif
+    if (!strcmp(page, "latest_reply") || !strcmp(page, "reply")) tile = s_tile;
+    if (!tile) return false;
+    lv_tileview_set_tile(lv_obj_get_parent(tile), tile, LV_ANIM_OFF);
+    return true;
+}
+
 void muse_latest_reply_build(lv_obj_t *tileview, muse_latest_reply_font_t font_for)
 {
     s_font_for = font_for;
-    s_tile = lv_tileview_add_tile(tileview, 0, 0, LV_DIR_RIGHT);
+    /* Sized from the panel: the 466 px layout as drawn, the Watcher's
+     * 412 px round panel scaled to fit (its scroll area was off-screen). */
+    int width = lv_display_get_horizontal_resolution(NULL);
+    int height = lv_display_get_vertical_resolution(NULL);
+    if (width <= 0) width = 466;
+    if (height <= 0) height = 466;
+    s_scroll_w = width >= 400 ? 320 : width - 72;
+    s_scroll_h = height - 186;
+    if (s_scroll_h < 120) s_scroll_h = 120;
+    int col = 0;
+#if WATCHER_PAGES
+    /* Left of the face, nearest first when swiping right: latest reply,
+     * gallery, notes, history. Columns run the other way. */
+    s_history_tile = make_text_page(tileview, col++, "HISTORY",
+                                    &s_history_scroll, &s_history_label, height);
+    s_notes_tile = make_text_page(tileview, col++, "NOTES",
+                                  &s_notes_scroll, &s_notes_label, height);
+#if CONFIG_MUSE_WATCHER_CAMERA
+    s_gallery_tile = make_gallery_page(tileview, col++, height);
+#endif
+#endif
+    s_tile = lv_tileview_add_tile(tileview, col, 0, col == 0 ? LV_DIR_RIGHT : LV_DIR_HOR);
     muse_theme_set_style_bg_color(s_tile, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(s_tile, LV_OPA_COVER, 0);
     lv_obj_set_scrollbar_mode(s_tile, LV_SCROLLBAR_MODE_OFF);
@@ -180,12 +505,12 @@ void muse_latest_reply_build(lv_obj_t *tileview, muse_latest_reply_font_t font_f
     lv_label_set_text(title, muse_lang_menu("LATEST REPLY"));
     lv_obj_set_style_text_font(title, muse_lang_label_font(lv_label_get_text(title), &lv_font_unscii_16), 0);
     muse_theme_set_style_text_color(title, lv_color_hex(0x8b84a8), 0);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 55);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, height * 55 / 466);
 
     s_scroll = lv_obj_create(s_tile);
     lv_obj_remove_style_all(s_scroll);
-    lv_obj_set_size(s_scroll, 320, 280);
-    lv_obj_align(s_scroll, LV_ALIGN_TOP_MID, 0, 106);
+    lv_obj_set_size(s_scroll, s_scroll_w, s_scroll_h);
+    lv_obj_align(s_scroll, LV_ALIGN_TOP_MID, 0, height * 106 / 466);
     lv_obj_set_scroll_dir(s_scroll, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(s_scroll, LV_SCROLLBAR_MODE_ACTIVE);
     lv_obj_remove_flag(s_scroll, LV_OBJ_FLAG_SCROLL_ELASTIC);
@@ -195,7 +520,7 @@ void muse_latest_reply_build(lv_obj_t *tileview, muse_latest_reply_font_t font_f
     lv_obj_set_style_width(s_scroll, 2, LV_PART_SCROLLBAR);
 
     s_label = lv_label_create(s_scroll);
-    lv_obj_set_width(s_label, 308);
+    lv_obj_set_width(s_label, s_scroll_w - 12);
     lv_label_set_long_mode(s_label, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_font(s_label, s_font_for(muse_lang_menu("No reply yet")), 0);
     muse_theme_set_style_text_color(s_label, lv_color_hex(0xd8d2ff), 0);
@@ -207,7 +532,7 @@ void muse_latest_reply_build(lv_obj_t *tileview, muse_latest_reply_font_t font_f
 
     s_new = lv_button_create(s_tile);
     lv_obj_set_size(s_new, 190, 42);
-    lv_obj_align(s_new, LV_ALIGN_TOP_MID, 0, 372);
+    lv_obj_align(s_new, LV_ALIGN_TOP_MID, 0, height - 94);
     muse_theme_set_style_bg_color(s_new, lv_color_hex(0xa77dff), 0);
     lv_obj_set_style_radius(s_new, 21, 0);
     lv_obj_set_style_shadow_width(s_new, 0, 0);
@@ -262,6 +587,23 @@ void muse_latest_reply_tick(void)
         if (action == 3 || action == 4) new_reply_cb(NULL);
         if (action == 5) lv_obj_scroll_to_y(s_scroll, LV_COORD_MAX, LV_ANIM_OFF);
     }
+#endif
+#if WATCHER_PAGES
+    /* A turn or photo landing while its page is up shows without a swipe. */
+    if ((s_active_tile == s_history_tile || s_active_tile == s_notes_tile)
+        && muse_history_revision() != s_pages_revision) {
+        refresh_history();
+        refresh_notes();
+        s_pages_revision = muse_history_revision();
+        s_pages_shown = true;
+    }
+#if CONFIG_MUSE_WATCHER_CAMERA
+    if (s_active_tile == s_gallery_tile
+        && watcher_gallery_revision() != s_gallery_revision) {
+        s_gallery_index = 0;
+        refresh_gallery();
+    }
+#endif
 #endif
     if (!s_visible || s_transition) return;
     muse_review_snapshot_t snapshot;

@@ -19,12 +19,29 @@
 #include <stdbool.h>
 #include "lvgl.h"
 
-/* LVGL-task-only view of the latest locally received answer. */
+/* LVGL-task-only view of the latest locally received answer. On the
+ * SenseCAP Watcher, build() also makes the Phase 2 pages left of it —
+ * chat history, notes and (with the camera) gallery — all RAM-only. */
 typedef const lv_font_t *(*muse_latest_reply_font_t)(const char *text);
 void muse_latest_reply_build(lv_obj_t *tileview, muse_latest_reply_font_t font_for);
 lv_obj_t *muse_latest_reply_tile(void);
 void muse_latest_reply_set_visible(bool visible);
 void muse_latest_reply_tick(void);
+/* Tiles build() made left of the face (the latest reply, plus the Watcher
+ * pages), for the face/Settings columns and the page dots. */
+int muse_latest_reply_left_pages(void);
+/* The active tile is one of these pages (a page to read: no idle close,
+ * and the tappable-options overlay stays available over it). */
+bool muse_latest_reply_is_page(lv_obj_t *tile);
+/* Its page-dot index, or -1. */
+int muse_latest_reply_dot(lv_obj_t *tile);
+/* "history" / "notes" / "gallery" / "latest_reply", or NULL. */
+const char *muse_latest_reply_page_name(lv_obj_t *tile);
+/* Tileview's active tile changed: refresh whichever page is now shown. */
+void muse_latest_reply_set_active(lv_obj_t *tile);
+/* Show the named page ("history"/"notes"/"gallery"/"latest_reply") in its
+ * tileview; false for an unknown name. Bench/console navigation. */
+bool muse_latest_reply_goto(const char *page);
 
 #if LV_USE_SNAPSHOT
 /* Serial bench requests, queued for the LVGL task; false for unknown keys. */
