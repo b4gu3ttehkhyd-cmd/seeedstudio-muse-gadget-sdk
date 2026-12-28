@@ -1032,6 +1032,10 @@ static void watcher_buttons(unsigned ev)
         }
 #endif
 #if CONFIG_MUSE_WATCHER_CAMERA
+        if (watcher_camera_preview_active()) {   /* wheel press exits camera to face */
+            watcher_camera_preview_close();
+            return;
+        }
         sleep_pending = true;
         sleep_deadline = now + 350;
 #else

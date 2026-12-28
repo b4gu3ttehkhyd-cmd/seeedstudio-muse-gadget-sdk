@@ -494,7 +494,7 @@ static void preview_toggle_task(void *arg)
         s_preview_saved = false;
         /* The view first, so the stream's first frames land on it. */
         s_preview_active = true;
-        muse_state_set_caption("LIVE VIEW • TAP IMAGE TO TAKE PHOTO");
+        muse_state_set_caption("LIVE VIEW - TAP PHOTO, WHEEL/BACK TO EXIT");
         muse_ui_image_hide();
         muse_ui_camera_hint(true);
         muse_board->display_lock(-1);

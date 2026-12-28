@@ -2561,7 +2561,7 @@ static void notify_sync(void)
 static void on_camera_hint_clicked(lv_event_t *e)
 {
     (void)e;
-    if (watcher_camera_preview_active()) watcher_camera_preview_toggle();
+    if (watcher_camera_preview_active()) watcher_camera_preview_close();
 }
 #endif
 
@@ -2892,7 +2892,7 @@ static void build_overlays(void)
     lv_obj_set_style_radius(s_camera_hint, 18, 0);
     lv_obj_add_flag(s_camera_hint, LV_OBJ_FLAG_HIDDEN);
     lv_obj_t *hint_text = lv_label_create(s_camera_hint);
-    lv_label_set_text(hint_text, "Tap to take a photo");
+    lv_label_set_text(hint_text, "X  Back to Tofu");
     lv_obj_center(hint_text);
     lv_obj_add_event_cb(s_camera_hint, on_camera_hint_clicked, LV_EVENT_CLICKED, NULL);
 #endif
@@ -4782,7 +4782,7 @@ void muse_ui_camera_hint(bool visible)
 {
     if (!s_ready || !s_camera_hint) return;
     muse_board->display_lock(-1);
-    if (visible) lv_obj_remove_flag(s_camera_hint, LV_OBJ_FLAG_HIDDEN);
+    if (visible) { lv_obj_remove_flag(s_camera_hint, LV_OBJ_FLAG_HIDDEN); lv_obj_move_foreground(s_camera_hint); }
     else lv_obj_add_flag(s_camera_hint, LV_OBJ_FLAG_HIDDEN);
     muse_board->display_unlock();
 }
