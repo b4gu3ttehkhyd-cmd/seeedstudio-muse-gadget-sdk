@@ -21,6 +21,9 @@ jobs:
     name: Build SenseCAP Watcher (Tofu Phase 1)
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
     container:
       image: espressif/idf:v6.0.3
     steps:
