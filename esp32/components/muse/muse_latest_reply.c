@@ -18,16 +18,16 @@
 #include "muse_theme_lvgl.h"
 
 #include <string.h>
-#if LV_USE_SNAPSHOT
 #include <stdatomic.h>
-#endif
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "muse_lang.h"
 #include "muse_review.h"
 #include "muse_text.h"
+#include "muse_state.h"
 #include "muse_ui.h"
+#include "muse_voice.h"
 #include "sdkconfig.h"
 #if CONFIG_MUSE_WATCHER_CAMERA
 #include "boards/watcher_camera.h"
@@ -62,6 +62,7 @@ static lv_image_dsc_t s_gallery_dsc;
 static lv_point_t s_gallery_press;
 #endif
 static lv_obj_t *s_active_tile;
+static atomic_int s_wheel_pending;   /* wheel turns queued for the LVGL task */
 #if LV_USE_SNAPSHOT
 static atomic_int s_bench_action;
 bool muse_latest_reply_bench(const char *command)
@@ -354,6 +355,28 @@ static void gallery_tap_cb(lv_event_t *event)
     }
 }
 
+static void gallery_delete_cb(lv_event_t *event)
+{
+    (void)event;
+    if (watcher_gallery_delete(s_gallery_index)) {
+        s_gallery_index = 0;
+        refresh_gallery();
+        muse_state_set_caption("Photo deleted");
+    }
+}
+
+static void gallery_send_cb(lv_event_t *event)
+{
+    (void)event;
+    char *photo = watcher_gallery_base64(s_gallery_index);
+    if (photo) {
+        muse_voice_send_photo(photo);
+        muse_state_set_caption("Sending photo to Tofu");
+    } else {
+        muse_state_set_caption("No photo to send");
+    }
+}
+
 static lv_obj_t *make_gallery_page(lv_obj_t *tileview, int col, int height)
 {
     lv_obj_t *tile = lv_tileview_add_tile(tileview, col, 0, LV_DIR_HOR);
@@ -380,6 +403,22 @@ static lv_obj_t *make_gallery_page(lv_obj_t *tileview, int col, int height)
     lv_obj_set_style_text_font(s_gallery_label, s_font_for("No photos yet."), 0);
     muse_theme_set_style_text_color(s_gallery_label, lv_color_hex(0xd8d2ff), 0);
     lv_obj_align(s_gallery_label, LV_ALIGN_BOTTOM_MID, 0, -height * 64 / 466);
+
+    lv_obj_t *send_btn = lv_btn_create(tile);
+    lv_obj_set_size(send_btn, 118, 40);
+    lv_obj_align(send_btn, LV_ALIGN_BOTTOM_MID, -66, -height * 18 / 466);
+    lv_obj_add_event_cb(send_btn, gallery_send_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *send_lbl = lv_label_create(send_btn);
+    lv_label_set_text(send_lbl, "Send to Tofu");
+    lv_obj_center(send_lbl);
+
+    lv_obj_t *delete_btn = lv_btn_create(tile);
+    lv_obj_set_size(delete_btn, 92, 40);
+    lv_obj_align(delete_btn, LV_ALIGN_BOTTOM_MID, 72, -height * 18 / 466);
+    lv_obj_add_event_cb(delete_btn, gallery_delete_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *delete_lbl = lv_label_create(delete_btn);
+    lv_label_set_text(delete_lbl, "Delete");
+    lv_obj_center(delete_lbl);
     return tile;
 }
 #endif /* CONFIG_MUSE_WATCHER_CAMERA */
@@ -455,6 +494,19 @@ void muse_latest_reply_set_active(lv_obj_t *tile)
     }
 #endif
 #endif
+}
+
+bool muse_latest_reply_wheel_scroll(int direction)
+{
+    lv_obj_t *scroll = NULL;
+    if (s_active_tile && s_active_tile == s_tile) scroll = s_scroll;
+#if WATCHER_PAGES
+    else if (s_active_tile && s_active_tile == s_history_tile) scroll = s_history_scroll;
+    else if (s_active_tile && s_active_tile == s_notes_tile) scroll = s_notes_scroll;
+#endif
+    if (!scroll) return false;
+    atomic_fetch_add(&s_wheel_pending, direction > 0 ? 1 : -1);
+    return true;
 }
 
 bool muse_latest_reply_goto(const char *page)
@@ -570,6 +622,16 @@ void muse_latest_reply_set_visible(bool visible)
 
 void muse_latest_reply_tick(void)
 {
+    int wheel = atomic_exchange(&s_wheel_pending, 0);
+    if (wheel) {
+        lv_obj_t *scroll = NULL;
+        if (s_active_tile && s_active_tile == s_tile) scroll = s_scroll;
+#if WATCHER_PAGES
+        else if (s_active_tile && s_active_tile == s_history_tile) scroll = s_history_scroll;
+        else if (s_active_tile && s_active_tile == s_notes_tile) scroll = s_notes_scroll;
+#endif
+        if (scroll) lv_obj_scroll_by(scroll, 0, -72 * wheel, LV_ANIM_OFF);
+    }
 #if LV_USE_SNAPSHOT
     int action = atomic_exchange(&s_bench_action, 0);
     if (action && s_tile) {

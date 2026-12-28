@@ -55,6 +55,10 @@ bool muse_voice_in_call(void);
 bool muse_voice_reply_holds_panel(void);
 bool muse_voice_ptt_call(void);
 bool muse_voice_ptt_enabled(void);   /* next press, not the current call */
+/* Send a gallery photo to Muse as its own turn (malloc'd base64 JPEG,
+ * ownership taken). Queued for the voice task; the reply plays like a
+ * voice note's. Any task. */
+void muse_voice_send_photo(char *jpeg_base64);
 const char *muse_voice_call_label(void);   /* NULL outside a PTT call */
 const char *muse_voice_call_hint(void);    /* yellow button, NULL outside PTT */
 /* Bounded best effort before software poweroff; suppresses new calls until
@@ -76,6 +80,7 @@ float muse_voice_monitor_db(void);
 
 /* Plays a short chirp at the current volume (when idle). */
 void muse_voice_request_chirp(void);
+void muse_voice_request_ding(void);   /* preview the ding at its slider volume */
 
 /* Runs muse_audio_loopback_test() at the current volume (when idle); results go to the log. */
 void muse_voice_request_loopback(void);

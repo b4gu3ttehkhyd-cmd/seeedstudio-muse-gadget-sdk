@@ -280,7 +280,7 @@ static void link_talk_press(void)
 }
 
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
-#define USER_KEYS_WHEEL (MUSE_BTN_REVIEW_PREV | MUSE_BTN_REVIEW_NEXT)   /* the wheel's turns, a user's too */
+#define USER_KEYS_WHEEL 0   /* press-only wake: rolling the wheel never wakes */
 #else
 #define USER_KEYS_WHEEL 0
 #endif
@@ -1038,13 +1038,15 @@ static void watcher_buttons(unsigned ev)
         set_asleep(true, "wheel click");
 #endif
     }
-    if ((ev & (MUSE_BTN_REVIEW_PREV | MUSE_BTN_REVIEW_NEXT)) && !wheel.down) {
+    if ((ev & (MUSE_BTN_REVIEW_PREV | MUSE_BTN_REVIEW_NEXT)) && !wheel.down
+        && !muse_state_asleep()) {   /* press-only wake: a roll while asleep does nothing */
 #if CONFIG_MUSE_WATCHER_CAMERA
         sleep_pending = false;
 #endif
-        set_asleep(false, "wheel review");
         muse_state_poke();
-        if (muse_review_step(ev & MUSE_BTN_REVIEW_NEXT ? 1 : -1)) {
+        if (muse_latest_reply_wheel_scroll(ev & MUSE_BTN_REVIEW_NEXT ? 1 : -1)) {
+            ESP_LOGI(TAG, "wheel: scrolling page text");
+        } else if (muse_review_step(ev & MUSE_BTN_REVIEW_NEXT ? 1 : -1)) {
             char page[96];
             int at = 0, pages = 0;
             if (muse_review_page(page, sizeof(page), &at, &pages)) {

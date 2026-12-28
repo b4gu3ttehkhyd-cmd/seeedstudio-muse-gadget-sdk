@@ -39,6 +39,10 @@ int muse_latest_reply_dot(lv_obj_t *tile);
 const char *muse_latest_reply_page_name(lv_obj_t *tile);
 /* Tileview's active tile changed: refresh whichever page is now shown. */
 void muse_latest_reply_set_active(lv_obj_t *tile);
+/* Wheel turn while a text page (latest reply/history/notes) is up: scroll
+ * that page's text by a few lines. False when no text page is active (the
+ * caller pages the face caption instead). Swipe changes tile pages. */
+bool muse_latest_reply_wheel_scroll(int direction);
 /* Show the named page ("history"/"notes"/"gallery"/"latest_reply") in its
  * tileview; false for an unknown name. Bench/console navigation. */
 bool muse_latest_reply_goto(const char *page);

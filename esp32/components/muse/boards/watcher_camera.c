@@ -91,32 +91,40 @@ static UINT jpeg_read(JDEC *jd, BYTE *buffer, UINT count)
 
 static unsigned s_draw_generation;   /* decode task: the generation being drawn */
 
+/* The frame being decoded, off-screen: LVGL only ever sees a whole frame
+ * (one muse_ui_image_draw under its mutex), never MCU strips of a half-new
+ * picture — that strip-by-strip draw was the preview tearing/glitching.
+ * Decoded at half scale (416 -> 208, a quarter of the pixels) and
+ * replicated 2x here: the preview is far smoother, and the photo kept in
+ * the gallery is still the full JPEG. Byte-swapped, as muse_ui_image_draw
+ * expects. */
+static uint16_t *s_frame_rgb;
+
 static UINT jpeg_draw(JDEC *jd, void *bitmap, JRECT *rect)
 {
+    (void)jd;
     if (atomic_load(&s_generation) != s_draw_generation) return 0;   /* stopped: abort */
-    int left = rect->left;
-    int top = rect->top;
-    int right = rect->right > CAMERA_PREVIEW_SIZE - 1 ? CAMERA_PREVIEW_SIZE - 1 : rect->right;
-    int bottom = rect->bottom > CAMERA_PREVIEW_SIZE - 1 ? CAMERA_PREVIEW_SIZE - 1 : rect->bottom;
-    if (left > right || top > bottom) return 1;
-
-    int source_w = rect->right - rect->left + 1;
-    int width = right - left + 1;
-    int height = bottom - top + 1;
-    if (width * height > CAMERA_MCU_PIXELS) return 0;
-    uint16_t pixels[CAMERA_MCU_PIXELS];
-    uint8_t *pixel_bytes = (uint8_t *)pixels;
+    if (!s_frame_rgb) return 0;
+    int w = rect->right - rect->left + 1, h = rect->bottom - rect->top + 1;
     const uint8_t *rgb = bitmap;
-    for (int y = top; y <= bottom; y++) {
-        for (int x = left; x <= right; x++) {
-            size_t si = ((size_t)(y - rect->top) * source_w + (x - rect->left)) * 3;
-            size_t di = ((size_t)(y - top) * width + (x - left)) * 2;
-            uint16_t px = ((rgb[si] & 0xF8) << 8) | ((rgb[si + 1] & 0xFC) << 3) | (rgb[si + 2] >> 3);
-            pixel_bytes[di] = px >> 8;
-            pixel_bytes[di + 1] = px & 0xFF;
+    for (int y = 0; y < h; y++) {
+        int dy = (rect->top + y) * 2;
+        if (dy >= CAMERA_PREVIEW_SIZE) break;
+        for (int x = 0; x < w; x++) {
+            int dx = (rect->left + x) * 2;
+            if (dx >= CAMERA_PREVIEW_SIZE) break;
+            size_t si = ((size_t)y * w + x) * 3;
+            uint16_t px = (uint16_t)(((rgb[si] & 0xF8) << 8) | ((rgb[si + 1] & 0xFC) << 3) | (rgb[si + 2] >> 3));
+            uint16_t swapped = (uint16_t)((px >> 8) | (px << 8));
+            uint16_t *dst = s_frame_rgb + (size_t)dy * CAMERA_PREVIEW_SIZE + dx;
+            dst[0] = swapped;
+            if (dx + 1 < CAMERA_PREVIEW_SIZE) dst[1] = swapped;
+            if (dy + 1 < CAMERA_PREVIEW_SIZE) {
+                dst[CAMERA_PREVIEW_SIZE] = swapped;
+                if (dx + 1 < CAMERA_PREVIEW_SIZE) dst[CAMERA_PREVIEW_SIZE + 1] = swapped;
+            }
         }
     }
-    muse_ui_image_draw(left, top, width, height, pixels);
     return 1;
 }
 
@@ -125,14 +133,19 @@ static void preview_draw(const uint8_t *jpeg, size_t len)
     /* One pool, kept: the decode task is its only user. */
     static void *pool;
     if (!pool) pool = heap_caps_malloc(CAMERA_JPEG_POOL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!pool) return;
+    if (!s_frame_rgb) {
+        s_frame_rgb = heap_caps_malloc((size_t)CAMERA_PREVIEW_SIZE * CAMERA_PREVIEW_SIZE * sizeof(uint16_t),
+                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (!pool || !s_frame_rgb) return;
     jpeg_source_t src = { .data = jpeg, .length = len };
     JDEC jd = {0};  /* the ROM decoder doesn't clear it */
     if (jd_prepare(&jd, jpeg_read, pool, CAMERA_JPEG_POOL, &src) == JDR_OK) {
         if (jd.width > 416 || jd.height > 416) {
             muse_state_set_caption("CAMERA FRAME TOO LARGE");
-        } else {
-            jd_decomp(&jd, jpeg_draw, 0);
+        } else if (jd_decomp(&jd, jpeg_draw, 1) == JDR_OK
+                   && atomic_load(&s_generation) == s_draw_generation) {
+            muse_ui_image_draw(0, 0, CAMERA_PREVIEW_SIZE, CAMERA_PREVIEW_SIZE, s_frame_rgb);
         }
     }
 }
@@ -300,7 +313,7 @@ bool watcher_gallery_frame(int index, const uint16_t **rgb565, int *width, int *
     JDEC jd = {0};
     if (jd_prepare(&jd, jpeg_read, pool, CAMERA_JPEG_POOL, &src) != JDR_OK) return false;
     /* A 640x480 still halves to 320x240; a 416 preview draws as-is. */
-    s_gallery_scale = jd.width > CAMERA_PREVIEW_SIZE || jd.height > CAMERA_PREVIEW_SIZE ? 1 : 0;
+    s_gallery_scale = jd.width > 240 || jd.height > 240 ? 1 : 0;   /* half-scale: full decode froze the LVGL task */
     int w = jd.width >> s_gallery_scale, h = jd.height >> s_gallery_scale;
     if (w > CAMERA_PREVIEW_SIZE) w = CAMERA_PREVIEW_SIZE;
     if (h > CAMERA_PREVIEW_SIZE) h = CAMERA_PREVIEW_SIZE;
@@ -318,6 +331,56 @@ bool watcher_gallery_frame(int index, const uint16_t **rgb565, int *width, int *
     *width = w;
     *height = h;
     return true;
+}
+
+static char *to_base64(const uint8_t *jpeg, size_t len);
+
+bool watcher_gallery_delete(int index)
+{
+    if (index < 0 || !s_lock) return false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool ok = index < s_gallery_count;
+    if (ok) {
+        /* Compact newest-first order into a fresh ring. */
+        uint8_t *keep[WATCHER_GALLERY_MAX];
+        size_t keep_len[WATCHER_GALLERY_MAX];
+        int kept = 0;
+        for (int i = 0; i < s_gallery_count; i++) {
+            int slot = (s_gallery_head + WATCHER_GALLERY_MAX - 1 - i) % WATCHER_GALLERY_MAX;
+            if (i == index) {
+                free(s_gallery[slot]);
+            } else {
+                keep[kept] = s_gallery[slot];
+                keep_len[kept] = s_gallery_len[slot];
+                kept++;
+            }
+        }
+        memset(s_gallery, 0, sizeof(s_gallery));
+        memset(s_gallery_len, 0, sizeof(s_gallery_len));
+        for (int i = 0; i < kept; i++) {
+            int slot = (kept - 1 - i) % WATCHER_GALLERY_MAX;
+            s_gallery[slot] = keep[i];
+            s_gallery_len[slot] = keep_len[i];
+        }
+        s_gallery_count = kept;
+        s_gallery_head = kept % WATCHER_GALLERY_MAX;
+        atomic_fetch_add(&s_gallery_revision, 1);
+    }
+    xSemaphoreGive(s_lock);
+    return ok;
+}
+
+char *watcher_gallery_base64(int index)
+{
+    if (index < 0 || !s_lock) return NULL;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    char *out = NULL;
+    if (index < s_gallery_count) {
+        int slot = (s_gallery_head + WATCHER_GALLERY_MAX - 1 - index) % WATCHER_GALLERY_MAX;
+        out = to_base64(s_gallery[slot], s_gallery_len[slot]);
+    }
+    xSemaphoreGive(s_lock);
+    return out;
 }
 
 esp_err_t watcher_camera_prepare(void)
@@ -445,9 +508,13 @@ static void preview_toggle_task(void *arg)
             muse_state_set_caption(err == ESP_ERR_TIMEOUT ? "HIMAX CAMERA NOT READY" : "CAMERA PREVIEW FAILED");
         }
     } else {
-        bool have_frame = preview_stop(true);
+        /* Face back at once: the stream teardown below can take a moment,
+         * and leaving the frozen frame up read as stuck. */
         muse_ui_camera_hint(false);
-        muse_state_set_caption(have_frame ? "PHOTO CAPTURED" : "NO CAMERA FRAME • TRY AGAIN");
+        muse_ui_image_hide();
+        muse_state_set_caption("PHOTO CAPTURED");
+        bool have_frame = preview_stop(true);
+        if (!have_frame) muse_state_set_caption("NO CAMERA FRAME • TRY AGAIN");
     }
     atomic_store(&s_busy, false);
     vTaskDeleteWithCaps(NULL);

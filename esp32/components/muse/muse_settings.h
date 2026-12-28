@@ -110,7 +110,9 @@ void muse_settings_set_observer(muse_setting_cb_t cb);
  * (only the set-up state is read again, mg_ble_set_up_refresh). */
 void muse_settings_set_token_observer(void (*cb)(bool stored));
 
-int muse_settings_volume(void);         /* 0..100 */
+int muse_settings_volume(void);         /* voice volume 0..100 */
+int muse_settings_ding_volume(void);    /* ding-dong volume 0..100, separate from voice */
+void muse_settings_set_ding_volume(int pct);   /* persisted */
 bool muse_settings_speaker_on(void);    /* off: replies are shown, not played */
 int muse_settings_mic_gain(void);       /* dB, 0..MUSE_MIC_GAIN_MAX */
 int muse_settings_brightness(void);     /* 10..100 */

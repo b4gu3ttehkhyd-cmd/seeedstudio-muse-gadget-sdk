@@ -889,10 +889,10 @@ static void display_pause(bool pause)
         pcnt_unit_stop(s_knob);
         pcnt_unit_disable(s_knob);
         s_wheel_moved = false;
-        for (int i = 0; i < 2; i++) {
-            gpio_wakeup_enable(lines[i], gpio_get_level(lines[i]) ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
-            gpio_intr_enable(lines[i]);
-        }
+        /* Press-only wake: the knob lines are NOT armed, so rolling the
+         * wheel neither wakes the chip nor the screen. The wheel press
+         * (expander EXP_INT, wait_buttons) still wakes. */
+        (void)lines;
         esp_sleep_enable_gpio_wakeup();
     } else {
         esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
@@ -1062,8 +1062,7 @@ static unsigned poll_wheel_turn(void)
         if (!s_wheel_moved) return 0;
         s_wheel_moved = false;
         moved = 0;
-        /* PCNT stops during sleep; the first edge opens the first page. */
-        return MUSE_BTN_REVIEW_NEXT;
+        return 0;   /* press-only wake: a roll in sleep is dropped */
     } else if (pcnt_unit_get_count(s_knob, &n) == ESP_OK && n) {
         pcnt_unit_clear_count(s_knob);
     }

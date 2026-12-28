@@ -545,6 +545,20 @@ static bool span_is_nocase(muse_vc_span_t s, const char *lit)
     return true;
 }
 
+static bool span_contains_nocase(muse_vc_span_t s, const char *lit)
+{
+    size_t n = strlen(lit);
+    if (!s.p || s.n < n) {
+        return false;
+    }
+    for (size_t i = 0; i + n <= s.n; i++) {
+        if (span_is_nocase((muse_vc_span_t){ s.p + i, n }, lit)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Sets *out only if the member is a string. */
 static bool get_string(const char *line, size_t len, const char *path, muse_vc_span_t *out)
 {
@@ -1638,7 +1652,19 @@ uint32_t muse_vc_call_event(muse_vc_call_t *c, const muse_vc_event_t *ev, int64_
     }
     case MUSE_VC_EV_REPLY_TEXT:
     case MUSE_VC_EV_REPLY_DONE:
+        muse_vc_call_activity(c, now_us);
+        return 0;
     case MUSE_VC_EV_USER_TEXT:
+        /* Only the caller ends the call: remember an explicit ask, so a
+         * session_control stop after Muse speaks (goodbye detection, an
+         * end-call tool call Muse made on its own) is ignored unless the
+         * caller actually told Muse to end it. */
+        c->user_asked_end = span_contains_nocase(ev->text, "end the call") ||
+                            span_contains_nocase(ev->text, "end call") ||
+                            span_contains_nocase(ev->text, "hang up") ||
+                            span_contains_nocase(ev->text, "stop the call") ||
+                            span_contains_nocase(ev->text, "goodbye") ||
+                            span_contains_nocase(ev->text, "bye bye");
         muse_vc_call_activity(c, now_us);
         return 0;
     case MUSE_VC_EV_HOLD:
@@ -1653,6 +1679,10 @@ uint32_t muse_vc_call_event(muse_vc_call_t *c, const muse_vc_event_t *ev, int64_
         muse_vc_call_activity(c, now_us);
         return MUSE_VC_ACT_HOLD;
     case MUSE_VC_EV_STOP:
+        if (!c->ptt && !c->user_asked_end) {
+            muse_vc_call_activity(c, now_us);   /* not the caller's ask: the call goes on */
+            return 0;
+        }
         return muse_vc_call_hang_up(c, MUSE_VC_END_STOP, now_us);
     case MUSE_VC_EV_ERROR:
         /* Before the call is live, an error means it didn't come up. Once live,

@@ -760,7 +760,7 @@ void muse_audio_notify(void)
             phase += 2.0f * (float)M_PI * NOTES[k] / MUSE_AUDIO_RATE;
             float env = (x < 0.05f ? x / 0.05f : 1.0f) * expf(-4.0f * x);
             float v = sinf(phase) + 0.25f * sinf(2.0f * phase);
-            buf[i] = (int16_t)(v * env * 6000.0f);
+            buf[i] = (int16_t)(v * env * 6000.0f * muse_settings_ding_volume() / 100.0f);   /* ding slider; voice volume separate */
         }
         muse_audio_write(buf, N);
     }

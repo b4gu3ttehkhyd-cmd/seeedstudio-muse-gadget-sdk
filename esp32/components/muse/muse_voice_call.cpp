@@ -153,6 +153,8 @@ static std::atomic<uint32_t> s_end_gen{0};         /* the call the voice task la
  * sees half of an edge: generation (16 bits), press number (15), held (1). */
 static std::atomic<uint32_t> s_talk_word{0};
 static std::atomic<uint32_t> s_flush_req{0}, s_flush_ack{0};
+static std::atomic<uint32_t> s_interrupt_req{0};   /* hands-free barge-in presses */
+static uint32_t s_interrupt_seen;
 static std::atomic<uint32_t> s_press_req{0}, s_press_ack{0}, s_press_clean{0};
 static std::atomic<uint32_t> s_status{0};
 static std::atomic<uint32_t> s_in_written{0};      /* bytes the voice task put in s_in */
@@ -1153,19 +1155,29 @@ static void on_line(void *ctx, const char *line, size_t len)
 
 static const int16_t s_quiet[MIC_PIECE] = {};
 
+/* Sends a queued response.cancel (a press/interrupt stopped the reply). */
+static bool send_cancel(void)
+{
+    if (!s_cancel[0] || !s_media_id) {
+        return true;
+    }
+    char esc[MUSE_VC_TURN_ID_MAX * 6 + 1], cancel[sizeof(esc) + 64];
+    if (muse_vc_json_escape(s_cancel, esc, sizeof(esc))) {
+        int n = snprintf(cancel, sizeof(cancel), "{\"type\":\"response.cancel\",\"response_id\":\"%s\"}\n", esc);
+        if (n > 0 && (size_t)n < sizeof(cancel) &&
+            !muse_session_call_send(s_media_id, reinterpret_cast<const uint8_t *>(cancel), (size_t)n, false)) {
+            return false;
+        }
+    }
+    s_cancel[0] = '\0';
+    return true;
+}
+
 /* A push-to-talk call's uplink: held audio, then quiet. */
 static bool pump_ptt(int64_t now)
 {
-    if (s_cancel[0]) {
-        char esc[MUSE_VC_TURN_ID_MAX * 6 + 1], cancel[sizeof(esc) + 64];
-        if (muse_vc_json_escape(s_cancel, esc, sizeof(esc))) {
-            int n = snprintf(cancel, sizeof(cancel), "{\"type\":\"response.cancel\",\"response_id\":\"%s\"}\n", esc);
-            if (n > 0 && (size_t)n < sizeof(cancel) &&
-                !muse_session_call_send(s_media_id, reinterpret_cast<const uint8_t *>(cancel), (size_t)n, false)) {
-                return false;
-            }
-        }
-        s_cancel[0] = '\0';
+    if (!send_cancel()) {
+        return false;
     }
     if (s_talk) {
         muse_vc_call_activity(&s_call, now);   /* holding the button isn't idle */
@@ -1218,6 +1230,9 @@ static bool pump_ptt(int64_t now)
 
 static bool pump_mic(int64_t now)
 {
+    if (s_call.state == MUSE_VC_LIVE && !send_cancel()) {
+        return false;   /* a hands-free interrupt's cancel goes before more mic */
+    }
     if (ptt_keeps_audio() && s_call.state != MUSE_VC_LIVE) {
         drop_before_call();   /* held audio waits for the call */
         return true;
@@ -1292,6 +1307,7 @@ static bool begin_call(uint32_t gen)
     }
     int64_t now = now_us();
     muse_vc_call_begin(&s_call, id, now);
+    s_call.ptt = s_ptt;   /* server stop ends PTT; hands-free only on the caller's ask */
     muse_vc_lines_init(&s_lines, s_line_buf, MUSE_VC_LINE_MAX);
     muse_vc_resampler_init(&s_down, MUSE_VC_WIRE_RATE, MUSE_VC_MIC_RATE);
     muse_vc_uplink_init(&s_up);
@@ -1397,6 +1413,26 @@ static void take_commands(int64_t now)
         emit(MUSE_VOICE_CALL_EV_ENDED, muse_vc_end_caption(MUSE_VC_END_LOCAL));
     } else if (end && end == s_call_gen) {
         take(muse_vc_call_hang_up(&s_call, MUSE_VC_END_LOCAL, now));
+    }
+    uint32_t irq = s_interrupt_req.load();
+    if (irq != s_interrupt_seen) {
+        s_interrupt_seen = irq;
+        if (!s_ptt && s_call.state == MUSE_VC_LIVE) {
+            /* Hands-free barge-in (wheel press): cancel Muse's reply on the
+             * server, drop its queued audio, and let the mic through. Local
+             * muting alone left the reply generating and the gate shut. */
+            s_cancel[0] = '\0';
+            if (s_call.open_response[0]) {
+                strlcpy(s_cancel, s_call.open_response, sizeof(s_cancel));
+            }
+            muse_vc_reply_gate_press(s_gate);
+            defer_clear();
+            ring_clear(&s_wait);
+            s_flush_req.fetch_add(1);
+            s_reply[0] = '\0';
+            muse_vc_call_activity(&s_call, now);
+            ESP_LOGI(TAG, "interrupt: reply cancelled, mic open");
+        }
     }
     uint32_t w = s_talk_word.load();
     if (s_ptt && !(s_st & ST_ENDED) && (w >> 16) == (newest_gen() & 0xffff)) {
@@ -1669,6 +1705,15 @@ extern "C" void muse_voice_call_set_talking(bool held)
     }
     talk_word(s_gen.load(), held);
     muse_session_call_wake();
+}
+
+extern "C" void muse_voice_call_interrupt(void)
+{
+    if (s_inited && v_call && !v_ptt) {
+        s_interrupt_req.fetch_add(1);
+        drain_out();   /* the old reply stops now; the session cancels it */
+        muse_session_call_wake();
+    }
 }
 
 extern "C" void muse_voice_call_end(void)

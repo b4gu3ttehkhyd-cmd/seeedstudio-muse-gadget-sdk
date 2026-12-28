@@ -939,6 +939,11 @@ static void stop(void)
     const char *stop_line = "{\"type\":\"conversation.item.added\",\"event_id\":\"evt_0123\",\"item\":{\"id\":\"item_0123\","
                             "\"type\":\"session_control\",\"role\":\"assistant\",\"status\":\"completed\","
                             "\"call_id\":\"6f1c0000-0000-4000-8000-00000000c0de\",\"name\":\"stop\",\"arguments\":\"{}\"}}";
+    line(id, stop_line);   /* Muse's own stop: only the caller ends it, ignored */
+    poll();
+    assert(count("end_call") == 0);
+    line(id, "{\"type\":\"conversation.item.input_audio_transcription.completed\","
+             "\"transcript\":\"end the call\"}");
     line(id, stop_line);
     line(id, stop_line);   /* a duplicate changes nothing */
     line(id, cavd(8000));  /* the goodbye's last words, still arriving */
@@ -948,6 +953,7 @@ static void stop(void)
     assert(read_all() == 2 * 640);
     serve_ending(id);
     char text[96];
+    expect_event(MUSE_VOICE_CALL_EV_HEARD, text);   /* "end the call" */
     expect_event(MUSE_VOICE_CALL_EV_ENDED, text);
     assert(!strcmp(text, "MUSE ENDED THE CALL"));
     print_ops("stop");

@@ -443,6 +443,8 @@ typedef struct {
     bool end_call_open;        /* sent, no answer yet */
     bool end_call_needed;
     bool held;
+    bool user_asked_end;       /* caller said end/hang up: a session_control stop may end it */
+    bool ptt;                  /* push-to-talk one-shot: a server stop ends it as before */
     bool speaking;             /* the server heard speech start and no end yet */
     bool awaiting_caller;      /* settled at a boundary with work open; until a new turn */
     char speaking_item[MUSE_VC_TURN_ID_MAX];   /* the item speech started on ("" if unnamed) */

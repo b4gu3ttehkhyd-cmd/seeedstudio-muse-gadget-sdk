@@ -309,7 +309,7 @@ static lv_obj_t *s_ble_sw, *s_ble_status;
 static lv_obj_t *s_notes_sw;
 #endif
 static lv_obj_t *s_spk_mute;   /* the muted-speaker icon on the Speaker row while speaker_volume is 0 */
-static lv_obj_t *s_spk_sw, *s_vol_val, *s_vol_sl, *s_gain_val, *s_gain_sl, *s_bright_val, *s_bright_sl, *s_mic_bar, *s_mic_val;
+static lv_obj_t *s_spk_sw, *s_vol_val, *s_vol_sl, *s_ding_val, *s_ding_sl, *s_gain_val, *s_gain_sl, *s_bright_val, *s_bright_sl, *s_mic_bar, *s_mic_val;
 static lv_obj_t *s_text_val, *s_text_sl;
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 static lv_obj_t *s_wake_sw;
@@ -1885,6 +1885,16 @@ static void on_volume(lv_event_t *e)
     }
 }
 
+static void on_ding_volume(lv_event_t *e)
+{
+    int v = lv_slider_get_value(s_ding_sl);
+    set_val(s_ding_val, "%d%%", v);
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+        muse_settings_set_ding_volume(v);   /* persisted, separate from voice */
+        muse_voice_request_ding();
+    }
+}
+
 static void on_gain(lv_event_t *e)
 {
     int db = lv_slider_get_value(s_gain_sl) * 3;
@@ -1953,7 +1963,7 @@ static void build_sound_page(lv_obj_t *tile)
 #if (CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY || CONFIG_MUSE_BOARD_SENSECAP_WATCHER) && CONFIG_MUSE_REALTIME_VOICE
     s_notes_sw = switch_row(list, "Voice notes", muse_settings_voice_notes(), on_notes_sw);
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
-    note(list, "Hold the wheel to record a voice note; release to send it. Tap Call for a hands-free live call, tap Call again to end it. Press the wheel while Muse speaks to interrupt.");
+    note(list, "Hold the wheel to talk, release to hear Muse reply. Tap Call for a hands-free live call, tap Call again to end it. Press the wheel while Muse speaks to interrupt.");
 #else
     note(list, "Off: hold yellow to talk live, release to listen; blue ends the call. On: hold yellow to send a voice note. Applies to the next call.");
 #endif
@@ -1978,7 +1988,8 @@ static void build_sound_page(lv_obj_t *tile)
         lv_obj_move_to_index(s_spk_mute, lv_obj_get_index(s_spk_sw));
         lv_obj_set_flag(s_spk_mute, LV_OBJ_FLAG_HIDDEN,
                         !muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume()));
-        s_vol_sl = slider(list, "Volume", 0, 100, muse_settings_volume(), &s_vol_val, on_volume);
+        s_vol_sl = slider(list, "Voice volume", 0, 100, muse_settings_volume(), &s_vol_val, on_volume);
+        s_ding_sl = slider(list, "Ding volume", 0, 100, muse_settings_ding_volume(), &s_ding_val, on_ding_volume);
     }
     s_gain_sl = slider(list, "Mic gain", 0, MUSE_MIC_GAIN_MAX / 3, muse_settings_mic_gain() / 3, &s_gain_val, on_gain);
 
@@ -2011,6 +2022,7 @@ static void build_sound_page(lv_obj_t *tile)
     note(list, "Holding the talk button also takes a photo, which goes to Muse with your voice note.");
 #endif
     if (s_vol_val) set_val(s_vol_val, "%d%%", muse_settings_volume());
+    if (s_ding_val) set_val(s_ding_val, "%d%%", muse_settings_ding_volume());
     set_val(s_gain_val, "%d dB", muse_settings_mic_gain() / 3 * 3);
 }
 

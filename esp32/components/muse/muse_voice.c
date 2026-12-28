@@ -363,6 +363,7 @@ static inline bool hands_free_off(void)
 static volatile bool s_monitor;
 static volatile float s_monitor_db = -100.0f;
 static volatile bool s_chirp;
+static volatile bool s_ding;
 static volatile bool s_loopback;
 static volatile bool s_mp3test;
 static atomic_int s_call_view;
@@ -394,12 +395,16 @@ bool muse_voice_reply_holds_panel(void)
 bool muse_voice_ptt_call(void) { return muse_voice_in_call() && atomic_load(&s_ptt_call); }
 bool muse_voice_ptt_enabled(void)
 {
-#if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER && CONFIG_MUSE_REALTIME_VOICE
+    /* Watcher: holding the wheel is push-to-talk in a live call, so the
+     * reply is spoken. A voice note's reply is text only (start_tts paces
+     * it silently; no TTS is plugged in), so routing the wheel hold to a
+     * note made replies inaudible apart from the notify ding -- whatever
+     * the Voice notes switch was left at. */
+    return true;
+#elif CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
     return !muse_settings_voice_notes();
 #else
-    /* Watcher (Phase 2): holding the wheel always records a voice note and
-     * sends it only on release -- never a live PTT call, whatever the Voice
-     * notes switch says. The hands-free live call is the Call pill only. */
     return false;
 #endif
 }
@@ -604,6 +609,18 @@ static void note_press(const muse_input_event_t *ev)
     s_press_at_us = ev->at_us ? ev->at_us : esp_timer_get_time();
 }
 
+/* A Call-button START_CALL that arrived while a reply/note was playing:
+ * got_event() used to drain and drop it, so Call did nothing until the
+ * screen slept and woke. Stash it; the voice loop runs it next. */
+static _Atomic(char *) s_gallery_photo;
+void muse_voice_send_photo(char *jpeg_base64)
+{
+    char *old = atomic_exchange(&s_gallery_photo, jpeg_base64);
+    free(old);
+}
+static muse_input_event_t s_stashed_start_call;
+static bool s_stashed_start_call_valid;
+
 static bool got_event(muse_ptt_t type)
 {
     muse_input_event_t ev;
@@ -631,6 +648,11 @@ static bool got_event(muse_ptt_t type)
         }
         if (ev_synthetic(&ev) && ev.type == MUSE_PTT_DOWN) {
             muse_wakeword_turn_ended();   /* a hands-free press dropped: its capture closes */
+        }
+        if (ev.type == MUSE_PTT_START_CALL) {
+            s_stashed_start_call = ev;   /* Call during a reply: run it after, never drop it */
+            s_stashed_start_call_valid = true;
+            continue;
         }
         muse_input_clear_call_pending(ev.mark);   /* a press dropped here starts nothing */
     }
@@ -1151,7 +1173,7 @@ static bool hatch_reply(bool *delivered, const char *opening)
                 if (!replied) {
                     /* In place of a vibration motor: flash the screen and,
                      * with the speaker on and the volume up, ping. */
-                    muse_state_flash();
+                    if (muse_state_asleep()) muse_state_flash();   /* awake: caption+ding are enough, no screen flash */
                     if (muse_settings_speaker_on() && muse_settings_volume() > 0) {
                         muse_audio_notify();
                     }
@@ -1181,14 +1203,15 @@ static bool hatch_reply(bool *delivered, const char *opening)
                 break;
             }
         }
-        if (got_event(MUSE_PTT_DOWN)) {
+        bool pressed = got_event(MUSE_PTT_DOWN);
+        if (pressed || s_stashed_start_call_valid) {
             ESP_LOGI(TAG, "reply interrupted");
             atomic_store(&s_reply_waiting, false);
             muse_hatch_turn_cancel();
             muse_state_set_progress(0);
             muse_state_set_level(0);
             muse_wakeword_set_playback(false);
-            return true;
+            return pressed;   /* a stashed Call runs in the voice loop, not as a press */
         }
         size_t n = muse_hatch_turn_read(buf, MUSE_AUDIO_CHUNK, speaking || done ? 0 : 20);
         if (n) {
@@ -2017,6 +2040,7 @@ static void call_input(call_ui_t *c)
                 c->mute_at_us = esp_timer_get_time();
                 c->speaking_until = 0;
                 muse_vc_gate_flush(&c->gate, c->mute_at_us);
+                muse_voice_call_interrupt();   /* cancel server-side too, not just local mute */
                 muse_audio_speaker_clear(NULL, 0);
                 muse_state_set_level(0);
                 muse_state_set_caption("Listening...");
@@ -2788,7 +2812,7 @@ static void voice_task(void *arg)
              * does the wake word opt-in. Not muse_wakeword_listening(): it
              * reads false while resting, and briefly after a reply until the
              * wake task applies playback off. */
-            bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_loopback && !client_playing() &&
+            bool rest = asleep && battery && !s_chirp && !s_ding && !s_mp3test && !s_loopback && !client_playing() &&
                         !muse_wakeword_enabled();
 #if HOLD_NOTES
             /* A press goes first: send_held() leaves it queued and returns
@@ -2820,6 +2844,35 @@ static void voice_task(void *arg)
                  * Wi-Fi to send saved notes), so the CPU can stay asleep. */
                 muse_state_wait_awake(s_waiting ? HELD_POLL_MS : REST_BACKSTOP_MS);
                 continue;
+            }
+            char *gallery_photo = atomic_exchange(&s_gallery_photo, NULL);
+            if (gallery_photo) {
+                /* Gallery "Send to Tofu": the photo as its own turn, reply
+                 * played/captioned like a voice note's. */
+                muse_wifi_power(MUSE_WIFI_FULL);
+                claim_audio(true);
+                atomic_store(&s_wifi_turn, true);
+                AT("sending gallery photo");
+                muse_hatch_turn_begin();
+                uint32_t note = muse_chat_note_id();
+                if (!muse_chat_attach_jpeg(gallery_photo, strlen(gallery_photo), note)) {
+                    ESP_LOGW(TAG, "gallery photo couldn't be queued");
+                }
+                muse_hatch_turn_end();
+                bool delivered;
+                pending_down = hatch_reply(&delivered, "Photo sent to Tofu");
+                pre_reset();
+                if (!pending_down && muse_state_mode(NULL) != MUSE_MODE_IDLE) {
+                    muse_state_make_happy();
+                    go_idle("");
+                }
+                continue;
+            }
+            if (s_ding) {
+                s_ding = false;
+                claim_audio(true);
+                muse_audio_notify();
+                pre_reset();
             }
             if (s_chirp || s_mp3test || s_loopback) {
                 claim_audio(true);
@@ -2886,7 +2939,10 @@ static void voice_task(void *arg)
             }
             /* The 20 ms read paces this loop. */
             idle_capture(false);
-            if (xQueueReceive(s_queue, &ev, 0) != pdTRUE) {
+            if (s_stashed_start_call_valid) {
+                ev = s_stashed_start_call;
+                s_stashed_start_call_valid = false;
+            } else if (xQueueReceive(s_queue, &ev, 0) != pdTRUE) {
                 continue;
             }
             muse_state_poke();
@@ -3200,6 +3256,12 @@ float muse_voice_monitor_db(void)
 void muse_voice_request_chirp(void)
 {
     s_chirp = true;
+    muse_state_nudge();
+}
+
+void muse_voice_request_ding(void)
+{
+    s_ding = true;
     muse_state_nudge();
 }
 

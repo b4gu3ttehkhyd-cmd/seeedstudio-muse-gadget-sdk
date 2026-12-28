@@ -1087,6 +1087,17 @@ static bool glue_console_command(const char *line) {
         fflush(stdout);
         return true;
     }
+    // ota=https://...: Wi-Fi OTA from the USB console (physical access,
+    // like flashing). Dual-slot with rollback; NVS/pairing untouched.
+    // force: our builds share a version string, so the newer-version
+    // check is skipped; https + board/chip checks in ota.c still apply.
+    if (!strncmp(line, "ota=", 4)) {
+        const char *url = line + 4;
+        bool ok = !strncmp(url, "https://", 8) && app_start_remote_ota(url, true, NULL, NULL);
+        printf("@ota %s\n", ok ? "starting" : "usage: ota=https://... (or busy)");
+        fflush(stdout);
+        return true;
+    }
     return glue_link_console(line);
 }
 

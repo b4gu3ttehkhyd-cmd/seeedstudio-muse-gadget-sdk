@@ -80,6 +80,9 @@ void muse_voice_call_start_ptt(void);
 void muse_voice_call_set_talking(bool held);
 /* Hangs up the current call. */
 void muse_voice_call_end(void);
+/* Hands-free barge-in: cancel Muse's current reply and drop its queued
+ * audio; the call stays up and the mic reopens. */
+void muse_voice_call_interrupt(void);
 /*
  * Mic audio for the call, 16 kHz mono, as it's captured. False if it was
  * dropped. In a push-to-talk call it's taken only while held (and not while

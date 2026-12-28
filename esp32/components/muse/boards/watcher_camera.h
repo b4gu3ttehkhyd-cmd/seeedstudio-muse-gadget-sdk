@@ -46,6 +46,10 @@ uint32_t watcher_gallery_revision(void);
 /* Decode photo `index` (0 = newest) to a cached native RGB565 buffer for
  * an LVGL image. LVGL task only; the buffer is reused by the next call. */
 bool watcher_gallery_frame(int index, const uint16_t **rgb565, int *width, int *height);
+/* Delete photo `index` (0 = newest). False if there is no such photo. */
+bool watcher_gallery_delete(int index);
+/* Photo `index` as a malloc'd base64 JPEG (caller frees), or NULL. */
+char *watcher_gallery_base64(int index);
 
 #ifdef __cplusplus
 }
