@@ -356,8 +356,9 @@ if(CONFIG_MUSE_AVATAR_SYNC)
     muse_avatar_add_webp(${COMPONENT_LIB})
     idf_component_get_property(avatar_littlefs joltwallet__littlefs COMPONENT_LIB)
     target_link_libraries(${COMPONENT_LIB} PRIVATE ${avatar_littlefs})
-elseif(CONFIG_MUSE_PIXEL_AVATAR)
-    # The avatar face's pixel pack (pixel_avatar.c) keeps its pack on "files".
+elseif(CONFIG_MUSE_PIXEL_AVATAR OR CONFIG_MUSE_WATCHER_CAMERA)
+    # The avatar face's pixel pack (pixel_avatar.c) and the Watcher gallery
+    # (boards/watcher_camera.c) keep their files on "files".
     target_sources(${COMPONENT_LIB} PRIVATE "avatar_files.c")
     idf_component_get_property(avatar_littlefs joltwallet__littlefs COMPONENT_LIB)
     target_link_libraries(${COMPONENT_LIB} PRIVATE ${avatar_littlefs})

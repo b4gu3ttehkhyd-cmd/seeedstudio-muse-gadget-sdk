@@ -38,7 +38,10 @@ esp_err_t watcher_camera_prepare(void);
 /*
  * Gallery (Phase 2): the last few photos taken on this board — preview
  * shutter, camera.capture and photo notes all land here — kept as JPEGs
- * in PSRAM until reboot. Nothing is written to flash.
+ * in PSRAM and persisted to the "files" LittleFS partition
+ * (/files/gallery/<seq>.jpg + index), so they survive reboot and OTA
+ * (which only writes the app slot). Without a usable files partition
+ * the gallery degrades to RAM-only and says so in the log.
  */
 #define WATCHER_GALLERY_MAX 6
 int watcher_gallery_count(void);
@@ -50,6 +53,9 @@ bool watcher_gallery_frame(int index, const uint16_t **rgb565, int *width, int *
 bool watcher_gallery_delete(int index);
 /* Photo `index` as a malloc'd base64 JPEG (caller frees), or NULL. */
 char *watcher_gallery_base64(int index);
+/* True when every gallery photo is on flash (or there are none and the
+ * store loaded): safe to reboot/OTA without losing photos. */
+bool watcher_gallery_persisted(void);
 
 #ifdef __cplusplus
 }

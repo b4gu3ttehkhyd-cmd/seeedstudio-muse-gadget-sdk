@@ -43,8 +43,8 @@
 #endif
 #include "muse_settings.h"
 #include "muse_motion.h"
-#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
-#include "muse_review.h"   /* realtime replies kept for wheel paging */
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+#include "muse_review.h"   /* realtime replies kept for wheel paging; notes/history */
 #endif
 #include "muse_state.h"
 #include "muse_wakeword_glue.h"
@@ -928,6 +928,12 @@ static void take_pre(rec_stats_t *st, size_t chunks)
 /* record(): a read failed before the release (or the toggled note's stop
  * press): a press that came out short then is a mic error, never a tap (#311). */
 static bool s_capture_failed;
+/* The last record()'s loudest 1 s (dBFS, -100 if unmeasured): the
+ * silent-hold gate in voice_task. Speech at arm's length reads
+ * -30..-15; a quiet room under -52. */
+static float s_record_loud_db = -100.0f;
+static bool s_record_measured;   /* false: no loudness ring, the gate must not fire */
+#define SILENT_HOLD_DB (-52.0f)
 
 /*
  * Records speech until release (the next press for a toggled note) or
@@ -1106,7 +1112,9 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
     if (seeded && !released) {
         muse_wakeword_turn_ended();   /* the cap or a failure ended it, not the glue */
     }
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
     if (heard_text[0]) muse_notes_add(heard_text);   /* transcript saved to Notes page */
+#endif
     *held = (released ? at_release : n) - pre;
 
     char tail[160];
@@ -1119,6 +1127,8 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
     float rms_db = st.frames ? 10.0f * log10f((float)(st.acc / st.frames / (32768.0 * 32768.0)) + 1e-10f) : -100.0f;
     char loud[28] = "";
     float loud_db;
+    s_record_measured = mg_loud1s_db(&st.loud, &loud_db);
+    s_record_loud_db = s_record_measured ? loud_db : -100.0f;
     if (mg_loud1s_db(&st.loud, &loud_db)) {
         snprintf(loud, sizeof(loud), ", loud1s %.1f dBFS", (double)loud_db);   /* the loudest 1 s window */
     }
@@ -1998,6 +2008,11 @@ typedef struct {
      * and background work, instead of flapping to thinking/working. */
     bool reply_muted, heard_since_mute;
     int64_t mute_at_us, speaking_until;
+    /* Silent-hold gate (PTT): chunks under SILENT_HOLD_DB go up as
+     * silence, with a hangover so word tails aren't clipped, so a hold
+     * with no speech gives Muse's VAD nothing to answer. */
+    int64_t gate_until;
+    bool press_speech;
 } call_ui_t;
 
 static void call_view(muse_voice_view_t view);
@@ -2058,12 +2073,15 @@ static void call_input(call_ui_t *c)
             finish_release(c);   /* old press closes before the new one opens */
             ++c->press;
             c->held = true;
+            c->press_speech = false;
+            c->gate_until = 0;
             muse_voice_call_set_talking(true);
             muse_vc_gate_init(&c->gate, false, 0);
             c->awaiting = false;
         } else if (c->ptt && ev.type == MUSE_PTT_UP && c->held) {
             c->held = false;
             muse_state_set_level(0);
+            if (!c->press_speech) muse_state_set_caption("Didn't catch that");
             call_view(c->live ? MUSE_VOICE_VIEW_THINKING : MUSE_VOICE_VIEW_CONNECTING);
             if (c->server_hold) {
                 muse_voice_call_set_talking(false);
@@ -2282,7 +2300,17 @@ static void run_call(bool ptt, size_t waking_chunks)
                    !aec &&
 #endif
                    muse_vc_gate_mic_open(&c.gate, now);
-        if (mic) mic = muse_voice_call_audio(s_chunk, MUSE_AUDIO_CHUNK);
+        const int16_t *mic_pcm = s_chunk;
+        if (ptt && mic) {
+            if (muse_audio_dbfs(s_chunk, MUSE_AUDIO_CHUNK) >= SILENT_HOLD_DB) {
+                if (!c.press_speech && c.release_until) muse_state_set_caption("Sending...");
+                c.press_speech = true;
+                c.gate_until = now + 300000;   /* hangover: word tails pass */
+            } else if (now >= c.gate_until) {
+                mic_pcm = silence;   /* no speech: Muse hears silence, starts no turn */
+            }
+        }
+        if (mic) mic = muse_voice_call_audio(mic_pcm, MUSE_AUDIO_CHUNK);
 #if CONFIG_MUSE_VOICE_SOFTWARE_AEC
         /* AEC sends its cleaned frames below, so `mic` is false in this mode.
          * Audio the call may not take (a server hold, say) reaches AEC as
@@ -2856,14 +2884,21 @@ static void voice_task(void *arg)
                 claim_audio(true);
                 atomic_store(&s_wifi_turn, true);
                 AT("sending gallery photo");
-                muse_hatch_turn_begin();
-                uint32_t note = muse_chat_note_id();
-                if (!muse_chat_attach_jpeg(gallery_photo, strlen(gallery_photo), note)) {
+                /* The photo as its own turn: attaching it to an empty
+                 * voice note died at the note's 0.3 s gate, unsent. */
+#if CONFIG_MUSE_PHOTO_NOTES
+                if (!muse_chat_send_photo_jpeg(gallery_photo, strlen(gallery_photo))) {
+#else
+                free(gallery_photo);
+                if (true) {
+#endif
                     ESP_LOGW(TAG, "gallery photo couldn't be queued");
+                    go_idle("Photo couldn't be sent");
+                    pre_reset();
+                    continue;
                 }
-                muse_hatch_turn_end();
                 bool delivered;
-                pending_down = hatch_reply(&delivered, "Photo sent to Tofu");
+                pending_down = hatch_reply(&delivered, "Sending photo to Tofu");
                 pre_reset();
                 if (!pending_down && muse_state_mode(NULL) != MUSE_MODE_IDLE) {
                     muse_state_make_happy();
@@ -3186,6 +3221,17 @@ static void voice_task(void *arg)
         if (!ok) {
             pre_reset();
             go_idle(why);   /* Muse failed it while recording */
+            continue;
+        }
+        if (!synthetic && held >= MIN_HELD_FRAMES && s_record_measured && s_record_loud_db < SILENT_HOLD_DB) {
+            /* Held with no speech: send nothing. The streamed start is
+             * cancelled before its end goes up, so Muse never gets a
+             * note; the kept copy is dropped, not saved for later. */
+            ESP_LOGI(TAG, "silent hold (loud1s %.1f dBFS): nothing sent", (double)s_record_loud_db);
+            muse_hatch_turn_cancel();
+            drop_rec();
+            pre_reset();
+            go_idle("Didn't catch that");
             continue;
         }
         AT("note's reply (Wi-Fi)");

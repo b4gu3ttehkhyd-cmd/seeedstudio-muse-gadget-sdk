@@ -109,7 +109,7 @@ menu "Muse"
     # The component manager resolves manifests before all managed Kconfigs.
     config MUSE_AVATAR_DEPS
         string
-        default "y" if MUSE_AVATAR_SYNC || MUSE_PIXEL_AVATAR
+        default "y" if MUSE_AVATAR_SYNC || MUSE_PIXEL_AVATAR || MUSE_WATCHER_CAMERA
         default "n"
 
     config MUSE_LATEST_REPLY

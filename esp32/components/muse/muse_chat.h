@@ -102,6 +102,14 @@ void muse_hatch_turn_cancel(void);
  */
 #define MUSE_CHAT_PHOTO_MAX (256u * 1024u)
 bool muse_chat_attach_jpeg(char *jpeg_base64, size_t len, uint32_t note);
+/*
+ * A photo as its own turn (the gallery's "Send to Tofu"): posts the
+ * image alone to /chat/stream, no voice note needed, and the reply
+ * follows like a note's. Takes ownership in every case. False only if
+ * it can't be queued; a queued photo that fails on the wire reports
+ * through the turn events (MUSE_HATCH_EV_ERROR), never as sent.
+ */
+bool muse_chat_send_photo_jpeg(char *jpeg_base64, size_t len);
 /* The note muse_hatch_turn_begin() just started (voice task). */
 uint32_t muse_chat_note_id(void);
 

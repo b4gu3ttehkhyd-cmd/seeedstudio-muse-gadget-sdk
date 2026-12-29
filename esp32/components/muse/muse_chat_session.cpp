@@ -183,7 +183,7 @@ enum cmd_type_t : uint8_t {
 #endif
     CMD_TEXT_CANCEL, CMD_WAKE, CMD_INCOMING, CMD_OPTION,
 #if CONFIG_MUSE_PHOTO_NOTES
-    CMD_PHOTO,
+    CMD_PHOTO, CMD_PHOTO_ONLY,
 #endif
 };
 
@@ -1659,6 +1659,47 @@ static void photo_attach(char *photo, size_t len, uint32_t gen)
     s_turn.photo = photo;
     s_turn.photo_len = len;
 }
+
+/*
+ * A photo as its own turn: a fresh turn whose whole request is the
+ * image item. (The old gallery path opened a voice note and attached
+ * the photo to it; with no speech the note died at the 0.3 s gate in
+ * record_note() and the photo went with it, unsent.)
+ */
+static void photo_only_begin(char *photo, size_t len, uint32_t gen)
+{
+    if (gen != s_gen.load() || !turn_start(gen, false)) {
+        free(photo);
+        return;
+    }
+    char head[MUSE_PHOTO_HEAD_MAX];
+    size_t head_len = muse_photo_head(head, sizeof(head), muse_chat_node_id());
+    s_turn.chat_id = head_len ? open_stream(K_CHAT, "POST", "/chat/stream", "application/json",
+                                            nullptr, nullptr, false) : 0;
+    bool ok = s_turn.chat_id != 0
+              && send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(head), head_len, false);
+    for (size_t off = 0; ok && off < len; off += CHAT_PART) {
+        size_t n = len - off < CHAT_PART ? len - off : CHAT_PART;
+        ok = send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(photo) + off, n, false);
+    }
+    free(photo);
+    ok = ok && send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(MUSE_CHAT_PHOTO_TAIL),
+                         sizeof(MUSE_CHAT_PHOTO_TAIL) - 1, true);
+    if (!ok) {
+        disconnect("photo chat/stream failed");
+        turn_fail("PHOTO COULDN'T BE SENT");
+        return;
+    }
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+    muse_history_add_user(s_turn.review, "(photo)");
+#endif
+    s_turn.body_sent = head_len + len + sizeof(MUSE_CHAT_PHOTO_TAIL) - 1;
+    s_turn.chat_posted = true;
+    s_turn.chat_us = s_turn.last_event_us = now_us();
+    s_turn.phase = P_WAIT_REPLY;
+    mark(M_SENT);
+    ESP_LOGI(TAG, "photo turn: %u byte request", (unsigned)s_turn.body_sent);
+}
 #endif
 
 /* Moves the mic into the note request; on release, sends the rest and waits for the reply. */
@@ -1688,6 +1729,7 @@ static bool record_note(void)
         return true;
     }
 #if CONFIG_MUSE_PHOTO_NOTES
+    bool had_photo __attribute__((unused)) = s_turn.photo != nullptr;   /* send_note_photo() clears it */
     if (s_turn.photo) {
         if ((s_turn.note_len && !send_note_part(false)) || !send_note_photo()) {
             return false;
@@ -1702,6 +1744,16 @@ static bool record_note(void)
     }
 #if CONFIG_MUSE_RESEND_NOTES
     s_turn.note_up = true;   /* from here Muse may have it, ack or not */
+#endif
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+    /* The history page's user side: a voice note has no transcript on
+     * the device (the server transcribes), so without this the reply
+     * landed in a slot with an empty user side. */
+    muse_history_add_user(s_turn.review,
+#if CONFIG_MUSE_PHOTO_NOTES
+                          had_photo ? "(voice note + photo)" :
+#endif
+                                         "(voice note)");
 #endif
     ESP_LOGI(TAG, "voice note: %.2fs, %u byte request", secs, (unsigned)s_turn.body_sent);
     mark(M_SENT);
@@ -3285,6 +3337,9 @@ static void handle(const cmd_t &cmd)
     case CMD_PHOTO:
         photo_attach(cmd.text, cmd.len, cmd.gen);
         break;
+    case CMD_PHOTO_ONLY:
+        photo_only_begin(cmd.text, cmd.len, cmd.gen);
+        break;
 #endif
     case CMD_INCOMING:
         if (cmd.gen != s_gen.load()) {
@@ -3712,6 +3767,22 @@ extern "C" bool muse_chat_attach_jpeg(char *jpeg_base64, size_t len, uint32_t no
         return false;
     }
     cmd_t cmd{ CMD_PHOTO, note, jpeg_base64, len };
+    if (xQueueSend(s_cmds, &cmd, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        free(jpeg_base64);
+        return false;
+    }
+    return true;
+}
+
+extern "C" bool muse_chat_send_photo_jpeg(char *jpeg_base64, size_t len)
+{
+    if (!s_cmds || len > MUSE_CHAT_PHOTO_MAX || !muse_chat_is_jpeg_base64(jpeg_base64, len)) {
+        free(jpeg_base64);
+        return false;
+    }
+    uint32_t gen = ++s_gen;   /* a turn of its own, like a press's */
+    drain_out();
+    cmd_t cmd{ CMD_PHOTO_ONLY, gen, jpeg_base64, len };
     if (xQueueSend(s_cmds, &cmd, pdMS_TO_TICKS(1000)) != pdTRUE) {
         free(jpeg_base64);
         return false;

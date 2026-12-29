@@ -76,7 +76,11 @@
 #include "muse_link.h"
 #include "muse_mem.h"
 #include "muse_settings.h"
+#include "muse_settings_ui.h"
 #include "muse_state.h"
+#if CONFIG_MUSE_WATCHER_CAMERA
+#include "boards/watcher_camera.h"
+#endif
 #if CONFIG_MUSE_REALTIME_VOICE
 #include "muse_voice_call.h"
 #endif
@@ -93,6 +97,47 @@ static void glue_press(muse_press_t src) {
 #endif
 
 static const char *TAG = "link.muse";
+
+/* Settings > About > Check for update (muse_settings_ui.h): phone-only
+ * OTA from the latest GitHub release's muse-gadget.bin asset. The
+ * release flow is: publish a release with that exact asset name; the
+ * board downloads it over Wi-Fi into the inactive app slot (dual-slot
+ * rollback, NVS and the files partition untouched, so pairing and the
+ * persisted gallery survive) and restarts into it. force, like the
+ * console ota= path: our builds share a version string, so the
+ * newer-version check would skip a same-string update; the https and
+ * board/chip image checks in ota.c still apply. */
+#define MUSE_UPDATE_URL \
+    "https://github.com/b4gu3ttehkhyd-cmd/seeedstudio-muse-gadget-sdk/releases/latest/download/muse-gadget.bin"
+static char s_update_status[160];
+static void update_status_cb(const ota_event_t *ev, void *user) {
+    (void)user;
+    const char *what = ev->result == OTA_RESULT_APPLIED    ? "Update installed. Restarting..."
+                       : ev->result == OTA_RESULT_RESTARTING ? "Restarting to install the update..."
+                       : ev->result == OTA_RESULT_SKIPPED  ? "Already up to date."
+                       : ev->result == OTA_RESULT_REFUSED  ? "That update isn't for this board."
+                       : ev->result == OTA_RESULT_UNSUPPORTED ? "Wi-Fi update isn't available in this build."
+                                                              : "Update failed. Check Wi-Fi and try again.";
+    snprintf(s_update_status, sizeof(s_update_status), "%s%s%s", what,
+             ev->detail && ev->detail[0] && ev->result == OTA_RESULT_FAILED ? " (" : "",
+             ev->detail && ev->detail[0] && ev->result == OTA_RESULT_FAILED ? ev->detail : "");
+    if (ev->detail && ev->detail[0] && ev->result == OTA_RESULT_FAILED) {
+        strlcat(s_update_status, ")", sizeof(s_update_status));
+    }
+    ESP_LOGI(TAG, "update check: %s", s_update_status);
+}
+bool muse_settings_ui_update_start(void) {
+    snprintf(s_update_status, sizeof(s_update_status), "Checking for update...");
+    return app_start_remote_ota(MUSE_UPDATE_URL, true, update_status_cb, NULL);
+}
+const char *muse_settings_ui_update_status(void) { return s_update_status; }
+bool muse_settings_ui_gallery_persisted(void) {
+#if CONFIG_MUSE_WATCHER_CAMERA
+    return watcher_gallery_persisted();
+#else
+    return true;
+#endif
+}
 
 #define BIT_STORAGE     BIT0    // NVS + identity ready: Muse may start
 #define BIT_LINK        BIT1    // boot connect done: Muse may use the radios

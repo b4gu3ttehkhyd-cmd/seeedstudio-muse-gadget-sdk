@@ -147,6 +147,23 @@ static inline size_t muse_note_head(char *out, size_t cap, const char *node)
 #define MUSE_CHAT_PHOTO_HEAD \
     "\"},{\"type\":\"image\",\"mime_type\":\"image/jpeg\",\"filename\":\"photo.jpg\",\"data_base64\":\""
 #define MUSE_CHAT_PHOTO_TAIL "\"}]}"
+/* A photo on its own (gallery "Send to Tofu"): the same image item as
+ * the only item, with a short message so the turn reads as a photo the
+ * person sent, downloadable in the Muse app like any image turn. */
+#define MUSE_CHAT_PHOTO_ONLY_FIELDS \
+    "\"message\":\"Photo from my Watcher\",\"output_modality\":\"text\",\"device\":\"" MUSE_CHAT_SPOKEN_DEVICE "\"," \
+    "\"items\":[{\"type\":\"image\",\"mime_type\":\"image/jpeg\",\"filename\":\"photo.jpg\",\"data_base64\":\""
+#define MUSE_PHOTO_HEAD_MAX (1 + 16 + MUSE_CHAT_NODE_MAX + sizeof(MUSE_CHAT_PHOTO_ONLY_FIELDS))
+static inline size_t muse_photo_head(char *out, size_t cap, const char *node)
+{
+    if (cap < MUSE_PHOTO_HEAD_MAX) return 0;
+    out[0] = '{';
+    size_t n = muse_chat_node_field(out + 1, cap - 1, node);
+    if (!n) return 0;
+    n += 1;
+    memcpy(out + n, MUSE_CHAT_PHOTO_ONLY_FIELDS, sizeof(MUSE_CHAT_PHOTO_ONLY_FIELDS));
+    return n + sizeof(MUSE_CHAT_PHOTO_ONLY_FIELDS) - 1;
+}
 /* Whether `data` is `len` bytes of base64 for a JPEG (muse_chat_image.c). */
 bool muse_chat_is_jpeg_base64(const char *data, size_t len);
 

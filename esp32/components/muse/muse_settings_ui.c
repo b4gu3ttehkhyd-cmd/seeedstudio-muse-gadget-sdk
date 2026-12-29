@@ -936,6 +936,10 @@ __attribute__((weak)) void muse_settings_ui_restart(void)
     muse_restart_soon(MUSE_RESTART_CONSOLE);   /* a planned restart, marked as one, off LVGL's stack */
 }
 
+__attribute__((weak)) bool muse_settings_ui_update_start(void) { return false; }
+__attribute__((weak)) const char *muse_settings_ui_update_status(void) { return ""; }
+__attribute__((weak)) bool muse_settings_ui_gallery_persisted(void) { return true; }
+
 /* ---------- navigation ---------- */
 
 static void forget_controls(lv_obj_t *p);
@@ -2438,12 +2442,28 @@ static void build_pass_lock_page(lv_obj_t *tile)
 /* ---------- About ---------- */
 
 static lv_obj_t *s_about_fw, *s_about_id, *s_about_model, *s_about_note;
+static lv_obj_t *s_update_note;
+static bool s_update_armed;   /* gallery not on flash: first tap warns, second updates */
 static const char *about_hint(void)
 {
     return muse_settings_developer() ? "Muse Gadgets. Developer mode is on." : "Muse Gadgets. Tap FW five times for developer mode.";
 }
 
 static void on_about_fw(lv_event_t *e);
+
+static void on_check_update(lv_event_t *e)
+{
+    (void)e;
+    if (!muse_settings_ui_gallery_persisted() && !s_update_armed) {
+        s_update_armed = true;
+        set_text(s_update_note, "Gallery photos are not saved to flash yet and would be lost. Tap again to update anyway.");
+        return;
+    }
+    s_update_armed = false;
+    set_text(s_update_note, muse_settings_ui_update_start()
+                                ? "Checking for update... keep Wi-Fi on. The board restarts if one installs."
+                                : "Update couldn't start. Check Wi-Fi and try again.");
+}
 
 static void build_about_page(lv_obj_t *tile)
 {
@@ -2455,6 +2475,11 @@ static void build_about_page(lv_obj_t *tile)
     lv_obj_add_event_cb(lv_obj_get_parent(s_about_fw), on_about_fw, LV_EVENT_CLICKED, NULL);
     s_about_id = info_row(list, "ID");
     s_about_reset = info_row(list, "Last reset");
+    button(list, "Check for update", COLOR_TEXT, on_check_update, NULL);
+    s_update_armed = false;
+    s_update_note = note(list, muse_settings_ui_gallery_persisted()
+                                   ? "Updates over Wi-Fi from GitHub. Photos and settings are kept."
+                                   : "Gallery photos are not saved to flash yet.");
     s_about_note = note(list, about_hint());
     s_fw_taps = 0;
 }
@@ -2467,6 +2492,8 @@ static void tick_about(void)
     muse_ble_status(&b);
     set_text(s_about_id, b.name);
     set_text(s_about_reset, muse_settings_ui_last_reset());
+    const char *update = muse_settings_ui_update_status();
+    if (update[0] && !s_update_armed) set_text(s_update_note, update);
     /* The tap counter goes back to the hint once the taps stop. */
     if (s_fw_taps && esp_timer_get_time() - s_fw_tap_us >= 3000000) {
         s_fw_taps = 0;
@@ -2934,7 +2961,7 @@ static void vib_leave(void)
 static void forget_controls(lv_obj_t *p)
 {
     if (p == s_aboutp) {
-        s_about_fw = s_about_note = NULL;
+        s_about_fw = s_about_note = s_update_note = NULL;
         s_fw_taps = 0;
     } else if (p == s_dev) {
         s_dev_sw = s_dev_tests = NULL;
