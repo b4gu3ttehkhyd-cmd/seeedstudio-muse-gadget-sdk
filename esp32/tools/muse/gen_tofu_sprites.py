@@ -31,36 +31,42 @@ class FrameSpec:
 
 # 20 curated Phase 1 frames covering all voice, idle, and tap reaction states.
 FRAMES: list[FrameSpec] = [
-    # Idle & natural blink (sheet 01)
-    FrameSpec("idle_0", "01-tofu-idle-blink-talking-listening.webp", 0, 0),
-    FrameSpec("idle_1", "01-tofu-idle-blink-talking-listening.webp", 0, 2),
-    FrameSpec("blink_half", "01-tofu-idle-blink-talking-listening.webp", 1, 1),
-    FrameSpec("blink_closed", "01-tofu-idle-blink-talking-listening.webp", 1, 2),
-    # Listening attentive head tilts (sheet 01)
-    FrameSpec("listen_0", "01-tofu-idle-blink-talking-listening.webp", 3, 1),
-    FrameSpec("listen_1", "01-tofu-idle-blink-talking-listening.webp", 3, 2),
-    # Talking lip-sync mouth levels (sheet 01)
-    FrameSpec("talk_0", "01-tofu-idle-blink-talking-listening.webp", 2, 0),
-    FrameSpec("talk_1", "01-tofu-idle-blink-talking-listening.webp", 2, 1),
-    FrameSpec("talk_2", "01-tofu-idle-blink-talking-listening.webp", 2, 2),
-    # Thinking finger-to-chin & upward ponder (sheet 02)
-    FrameSpec("think_0", "02-tofu-wave-happy-thinking-shy.webp", 2, 0),
-    FrameSpec("think_1", "02-tofu-wave-happy-thinking-shy.webp", 2, 1),
-    FrameSpec("think_2", "02-tofu-wave-happy-thinking-shy.webp", 2, 2),
-    # Greeting wave (sheet 02)
-    FrameSpec("wave_0", "02-tofu-wave-happy-thinking-shy.webp", 0, 1),
-    FrameSpec("wave_1", "02-tofu-wave-happy-thinking-shy.webp", 0, 2),
-    # Tap/pet joyful jump (sheet 02)
-    FrameSpec("happy_0", "02-tofu-wave-happy-thinking-shy.webp", 1, 1, anchor_bottom=False),
-    FrameSpec("happy_1", "02-tofu-wave-happy-thinking-shy.webp", 1, 2, anchor_bottom=False),
-    # Tap/pet shy blush (sheet 02)
-    FrameSpec("shy_0", "02-tofu-wave-happy-thinking-shy.webp", 3, 2),
-    # Tap/pet blowing pink heart kiss (sheet 03)
-    FrameSpec("kiss_0", "03-tofu-sleepy-wake-point-kiss.webp", 3, 0),
-    # Offline / drowsy sleepy yawn (sheet 03)
-    FrameSpec("sleepy_0", "03-tofu-sleepy-wake-point-kiss.webp", 0, 1),
-    # Wake stretch (sheet 03)
-    FrameSpec("wake_0", "03-tofu-sleepy-wake-point-kiss.webp", 1, 1),
+    # Canva background-removed cutouts (alpha preserved: eye whites stay opaque
+    # in dark mode, unlike white-keying the sheets which punched eyes out).
+    FrameSpec("idle_0", "canva/idle_0.png", 0, 0),
+    FrameSpec("idle_1", "canva/idle_1.png", 0, 0),
+    FrameSpec("idle_2", "canva/idle_2.png", 0, 0),
+    FrameSpec("idle_3", "canva/idle_3.png", 0, 0),
+    FrameSpec("blink_half", "canva/blink_0.png", 0, 0),
+    FrameSpec("blink_closed", "canva/blink_1.png", 0, 0),
+    FrameSpec("listen_0", "canva/listening_0.png", 0, 0),
+    FrameSpec("listen_1", "canva/listening_1.png", 0, 0),
+    FrameSpec("talk_0", "canva/talking_0.png", 0, 0),
+    FrameSpec("talk_1", "canva/talking_1.png", 0, 0),
+    FrameSpec("talk_2", "canva/talking_2.png", 0, 0),
+    FrameSpec("talk_3", "canva/talking_3.png", 0, 0),
+    FrameSpec("think_0", "canva/thinking_0.png", 0, 0),
+    FrameSpec("think_1", "canva/thinking_1.png", 0, 0),
+    FrameSpec("think_2", "canva/thinking_0.png", 0, 0),
+    FrameSpec("wave_0", "canva/wave_0.png", 0, 0),
+    FrameSpec("wave_1", "canva/wave_1.png", 0, 0),
+    FrameSpec("wave_2", "canva/wave_2.png", 0, 0),
+    FrameSpec("wave_3", "canva/wave_3.png", 0, 0),
+    FrameSpec("happy_0", "canva/happy_0.png", 0, 0, anchor_bottom=False),
+    FrameSpec("happy_1", "canva/happy_1.png", 0, 0, anchor_bottom=False),
+    FrameSpec("shy_0", "canva/shy_0.png", 0, 0),
+    FrameSpec("shy_1", "canva/shy_1.png", 0, 0),
+    FrameSpec("shy_2", "canva/shy_2.png", 0, 0),
+    FrameSpec("shy_3", "canva/shy_3.png", 0, 0),
+    FrameSpec("kiss_0", "canva/kiss_0.png", 0, 0),
+    FrameSpec("kiss_1", "canva/kiss_1.png", 0, 0),
+    FrameSpec("kiss_2", "canva/kiss_2.png", 0, 0),
+    FrameSpec("sleepy_0", "canva/sleepy_0.png", 0, 0),
+    FrameSpec("sleepy_1", "canva/sleepy_1.png", 0, 0),
+    FrameSpec("wake_0", "canva/wake_0.png", 0, 0),
+    FrameSpec("wake_1", "canva/wake_1.png", 0, 0),
+    FrameSpec("wake_2", "canva/wake_2.png", 0, 0),
+    FrameSpec("wake_3", "canva/wake_3.png", 0, 0),
 ]
 
 
@@ -418,14 +424,20 @@ def main() -> None:
 
     sheet_cache: dict[str, tuple[Image.Image, list[list[tuple[int, int, int, int]]]]] = {}
     for spec in FRAMES:
+        if spec.sheet.endswith(".png"):
+            continue
         if spec.sheet not in sheet_cache:
             im = Image.open(args.sprites_dir / spec.sheet).convert("RGB")
             sheet_cache[spec.sheet] = (im, detect_sheet_cells(im))
 
     # Reference standing height = idle_0 height so scale is uniform across all poses
-    ref_im, ref_grid = sheet_cache[FRAMES[0].sheet]
-    rx0, ry0, rx1, ry1 = ref_grid[FRAMES[0].row][FRAMES[0].col]
-    ref_h = ry1 - ry0 + 1
+    if FRAMES[0].sheet.endswith(".png"):
+        ref_im = Image.open(args.sprites_dir / FRAMES[0].sheet).convert("RGBA")
+        ref_h = ref_im.getbbox()[3] - ref_im.getbbox()[1]
+    else:
+        ref_im, ref_grid = sheet_cache[FRAMES[0].sheet]
+        rx0, ry0, rx1, ry1 = ref_grid[FRAMES[0].row][FRAMES[0].col]
+        ref_h = ry1 - ry0 + 1
     scale = args.height / float(ref_h)
 
     encoded_frames = []
@@ -435,11 +447,15 @@ def main() -> None:
     total_flash = 0
 
     for spec in FRAMES:
-        im, grid = sheet_cache[spec.sheet]
-        x0, y0, x1, y1 = grid[spec.row][spec.col]
-        # Crop exact detected bounds; remove_white_bg adds its own 4 px white margin.
-        cell = im.crop((x0, y0, x1 + 1, y1 + 1))
-        matted = remove_white_bg(cell)
+        if spec.sheet.endswith(".png"):
+            # Canva cutout: trust its alpha, never white-key (eyes stay intact).
+            cut = Image.open(args.sprites_dir / spec.sheet).convert("RGBA")
+            matted = cut.crop(cut.getbbox())
+        else:
+            im, grid = sheet_cache[spec.sheet]
+            x0, y0, x1, y1 = grid[spec.row][spec.col]
+            cell = im.crop((x0, y0, x1 + 1, y1 + 1))
+            matted = remove_white_bg(cell)
 
         # Scale uniformly with LANCZOS; clamp max height so jumping frames fit cleanly
         nw = max(16, int(round(matted.width * scale)))

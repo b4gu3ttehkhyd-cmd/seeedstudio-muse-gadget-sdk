@@ -648,6 +648,9 @@ static void on_row(row_t *r)
             char line[EV_TEXT];
             muse_hatch_tail_words(heard, line, sizeof(line));
             emit(MUSE_HATCH_EV_HEARD, line);
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+            muse_history_add_user(s_turn.review, heard);
+#endif
             s_turn.heard = true;
         }
         return;

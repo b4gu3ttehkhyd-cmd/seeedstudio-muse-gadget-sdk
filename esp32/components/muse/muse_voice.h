@@ -59,6 +59,8 @@ bool muse_voice_ptt_enabled(void);   /* next press, not the current call */
  * ownership taken). Queued for the voice task; the reply plays like a
  * voice note's. Any task. */
 void muse_voice_send_photo(char *jpeg_base64);
+/* Notes-page record: buffer locally (ADPCM), send+transcribe only on Stop. */
+void muse_voice_notes_record(bool on);
 const char *muse_voice_call_label(void);   /* NULL outside a PTT call */
 const char *muse_voice_call_hint(void);    /* yellow button, NULL outside PTT */
 /* Bounded best effort before software poweroff; suppresses new calls until

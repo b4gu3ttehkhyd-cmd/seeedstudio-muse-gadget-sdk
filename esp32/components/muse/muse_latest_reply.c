@@ -209,6 +209,7 @@ static void record_note_cb(lv_event_t *event)
     s_recording_note = !s_recording_note;
     /* Same voice-note path as holding the wheel: press starts room
      * recording, press again stops and sends; transcript lands in Notes. */
+    if (s_recording_note) muse_voice_notes_record(true);   /* nothing sends until Stop; finish clears it */
     muse_input_touch_talk(s_recording_note);
     if (s_record_label) lv_label_set_text(s_record_label, s_recording_note ? "Stop & send" : "Record note");
     muse_state_set_caption(s_recording_note ? "Recording note - tap Stop" : "Sending note");
@@ -716,8 +717,7 @@ void muse_latest_reply_tick(void)
 #endif
 #if WATCHER_PAGES
     /* A turn or photo landing while its page is up shows without a swipe. */
-    if ((s_active_tile == s_history_tile || s_active_tile == s_notes_tile)
-        && muse_history_revision() != s_pages_revision) {
+    if (muse_history_revision() != s_pages_revision) {   /* sync even if active-tile tracking lagged a swipe */
         refresh_history();
         refresh_notes();
         s_pages_revision = muse_history_revision();

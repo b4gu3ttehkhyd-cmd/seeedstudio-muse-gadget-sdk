@@ -337,21 +337,37 @@ static esp_err_t adc_open(void)
     return ESP_OK;
 }
 
-/* The divider's eight-sample average in battery mV (62k/20k); 0 without calibration. */
+/* Battery mV (62k/20k), smoothed: median-of-8 kills ADC spikes, then an EMA
+ * across the 2 s readings stops the % jumping up/down with load (Wi-Fi TX,
+ * speaker, backlight sag the cell). 0 without calibration. */
 static int battery_mv(void)
 {
     if (!s_cali) {
         return 0;
     }
-    int sum = 0;
+    int v[8];
     for (int i = 0; i < 8; i++) {
         int raw, mv;
         if (adc_oneshot_read(s_adc, BATT_ADC, &raw) != ESP_OK || adc_cali_raw_to_voltage(s_cali, raw, &mv) != ESP_OK) {
             return 0;
         }
-        sum += mv;
+        v[i] = mv;
     }
-    return sum / 8 * 82 / 20;
+    for (int i = 1; i < 8; i++) {   /* insertion sort, median below */
+        int x = v[i], j = i - 1;
+        while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j--; }
+        v[j + 1] = x;
+    }
+    int now_mv = (v[3] + v[4]) / 2 * 82 / 20;
+    static int s_filtered_mv;
+    if (!s_filtered_mv) {
+        s_filtered_mv = now_mv;
+    } else {
+        int step = (now_mv - s_filtered_mv) / 8;   /* EMA alpha 1/8 (~16 s) */
+        if (step == 0 && now_mv != s_filtered_mv) step = now_mv > s_filtered_mv ? 1 : -1;
+        s_filtered_mv += step;
+    }
+    return s_filtered_mv;
 }
 
 /*

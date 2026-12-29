@@ -502,6 +502,11 @@ static bool s_fail_caption;   /* the idle caption is a failed turn's */
 static bool s_fail_away;      /* and Muse has been out of reach since */
 static bool s_tried;     /* it went to Muse */
 static bool s_rec_partial; /* streamed past the kept buffer: never resend the tail as a whole note */
+static atomic_bool s_notes_mode;  /* Notes record: buffer, send only on Stop */
+static uint8_t *s_adpcm;          /* ADPCM note buffer (8 KB/s), PSRAM */
+static size_t s_adpcm_frames, s_adpcm_cap_frames;
+static muse_adpcm_t s_adpcm_enc;
+void muse_voice_notes_record(bool on) { atomic_store(&s_notes_mode, on); }
 
 typedef struct {
     int16_t *pcm;
@@ -913,6 +918,14 @@ static void take(rec_stats_t *st, const int16_t *pcm)
 {
     if (hands_free_off()) return;
     keep(st, pcm, MUSE_AUDIO_CHUNK);
+    if (s_adpcm) {   /* Notes record: local only, nothing sent until Stop */
+        if (s_adpcm_frames + MUSE_AUDIO_CHUNK <= s_adpcm_cap_frames) {
+            muse_adpcm_encode_block(&s_adpcm_enc, pcm, MUSE_AUDIO_CHUNK,
+                                    s_adpcm + s_adpcm_frames / 2);
+            s_adpcm_frames += MUSE_AUDIO_CHUNK;
+        }
+        return;
+    }
     if (!s_rec) {
         if (s_live) {
             muse_hatch_turn_audio(pcm, MUSE_AUDIO_CHUNK);
@@ -994,7 +1007,18 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
     s_rec_n = s_sent = 0;
     s_rec_partial = false;
     s_live = s_tried = false;
-    if (!s_rec || (muse_hatch_ready() && !s_held_count)) {
+    if (atomic_load(&s_notes_mode) && !seeded) {
+        /* Buffer the whole note locally as ADPCM; send+transcribe on Stop. */
+        static const size_t try_bytes[] = {1536 * 1024, 1024 * 1024, 768 * 1024, 512 * 1024};
+        s_adpcm = NULL; s_adpcm_frames = 0; s_adpcm_cap_frames = 0;
+        memset(&s_adpcm_enc, 0, sizeof(s_adpcm_enc));
+        for (size_t i = 0; i < sizeof(try_bytes) / sizeof(try_bytes[0]) && !s_adpcm; i++) {
+            s_adpcm = heap_caps_malloc(try_bytes[i], MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (s_adpcm) s_adpcm_cap_frames = try_bytes[i] * 2;
+        }
+        ESP_LOGI(TAG, "notes record buffered locally, cap %.0fs", (double)s_adpcm_cap_frames / MUSE_AUDIO_RATE);
+    }
+    if (!s_adpcm && (!s_rec || (muse_hatch_ready() && !s_held_count))) {
         go_live();
     }
 #if CONFIG_MUSE_PHOTO_NOTES
@@ -1047,7 +1071,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
     size_t pre = n;
     bool released = false;
     size_t at_release = 0;
-    size_t stop_at = MAX_FRAMES;
+    size_t stop_at = s_adpcm && s_adpcm_cap_frames < MAX_FRAMES ? s_adpcm_cap_frames : MAX_FRAMES;
     while (n + MUSE_AUDIO_CHUNK <= stop_at && !hands_free_off()) {
         if (muse_audio_read(s_chunk, MUSE_AUDIO_CHUNK) != ESP_OK) {
             s_capture_failed = !released;
@@ -1086,7 +1110,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
         }
         n += MUSE_AUDIO_CHUNK;
         bool tick = n % (MUSE_AUDIO_CHUNK * 5) == 0;
-        if (tick && s_rec && !s_live && !gave_up && !s_held_count && muse_hatch_ready() && rec_owner_current()) {
+        if (tick && !s_adpcm && s_rec && !s_live && !gave_up && !s_held_count && muse_hatch_ready() && rec_owner_current()) {
             ESP_LOGI(TAG, "Muse in reach: streaming the note so far");
             go_live();
         }
@@ -1198,6 +1222,9 @@ static bool hatch_reply(bool *delivered, const char *opening)
                 if (!speaking && !replied) {
                     muse_state_set_caption("\"%s\"", text);
                 }
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+                if (atomic_load(&s_notes_mode) && text[0]) muse_notes_add(text);
+#endif
                 break;
             case MUSE_HATCH_EV_SENT:
                 *delivered = true;
@@ -1583,6 +1610,9 @@ static void drop_rec(void)
 {
     free(s_rec);
     s_rec = NULL;
+    free(s_adpcm);
+    s_adpcm = NULL;
+    s_adpcm_frames = s_adpcm_cap_frames = 0;
 }
 
 #if HOLD_NOTES
@@ -1935,6 +1965,30 @@ static bool held_due(void)
 static bool finish_note(void)
 {
     bool delivered;
+    if (s_adpcm) {
+        /* Stop pressed: now send the buffered note, then transcribe/reply. */
+        muse_state_set_mode(MUSE_MODE_THINKING);
+        muse_state_set_caption("Sending note");
+        go_live();
+        muse_adpcm_t dec = {0};
+        static int16_t buf[MUSE_AUDIO_CHUNK];
+        for (size_t off = 0; off + MUSE_AUDIO_CHUNK <= s_adpcm_frames; off += MUSE_AUDIO_CHUNK) {
+            muse_adpcm_decode_block(&dec, s_adpcm + off / 2, MUSE_AUDIO_CHUNK, buf);
+            size_t sent = 0;
+            while (sent < MUSE_AUDIO_CHUNK) {
+                size_t n = muse_hatch_turn_audio_wait(buf + sent, MUSE_AUDIO_CHUNK - sent, 100);
+                if (!n) break;
+                sent += n;
+            }
+        }
+        muse_hatch_turn_end();
+        muse_audio_chirp(0);
+        bool interrupted = hatch_reply(&delivered, "Sending note");
+        free(s_adpcm); s_adpcm = NULL; s_adpcm_frames = s_adpcm_cap_frames = 0;
+        atomic_store(&s_notes_mode, false);
+        drop_rec();
+        return interrupted;
+    }
 #if CONFIG_MUSE_PHOTO_NOTES
     if (s_live) {
         muse_photo_note_wait();   /* the press's photo goes up with the note's end */
@@ -2163,17 +2217,15 @@ static void call_view(muse_voice_view_t view)
 static char s_call_reply[1536];
 static uint32_t s_call_reply_turn, s_call_reply_rev;
 static bool s_call_reply_open;
+static uint32_t s_call_user_turn;   /* heard turn awaiting its reply */
 
 static void call_reply_flush(void)
 {
     if (!s_call_reply_open) return;
     s_call_reply_open = false;
     if (!s_call_reply[0] || !s_call_reply_turn) return;
-    muse_review_snapshot_t snap;
-    muse_review_snapshot(NULL, 0, &snap);
-    if (snap.revision == s_call_reply_rev) {
-        muse_review_store(s_call_reply_turn, s_call_reply);
-    }
+    (void)s_call_reply_rev;
+    muse_review_store(s_call_reply_turn, s_call_reply);   /* latest + history, always */
     s_call_reply[0] = '\0';
 }
 
@@ -2181,7 +2233,8 @@ static void call_reply_begin(void)
 {
     call_reply_flush();
     s_call_reply[0] = '\0';
-    s_call_reply_turn = muse_review_turn();
+    s_call_reply_turn = s_call_user_turn ? s_call_user_turn : muse_review_turn();
+    s_call_user_turn = 0;
     muse_review_snapshot_t snap;
     muse_review_snapshot(NULL, 0, &snap);
     s_call_reply_rev = snap.revision;
@@ -2269,6 +2322,8 @@ static void run_call(bool ptt, size_t waking_chunks)
                 c.speaking_until = 0;   /* the user is talking now: listening, not speaking */
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
                 call_reply_flush();   /* the last reply is over: keep it for the wheel */
+                s_call_user_turn = muse_review_turn();
+                muse_history_add_user(s_call_user_turn, text);
                 if (c.reply_muted) c.heard_since_mute = true;
 #endif
                 muse_state_set_caption("\"%s\"", text);

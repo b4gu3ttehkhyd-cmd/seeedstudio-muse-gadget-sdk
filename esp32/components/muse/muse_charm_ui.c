@@ -15,6 +15,7 @@
 #endif
 
 #include "sdkconfig.h"
+#include "muse_board.h"
 #include "muse_input.h"
 #include "muse_settings.h"
 #include "muse_state.h"
@@ -119,6 +120,8 @@ static lv_obj_t *s_wifi_dot;
 static lv_obj_t *s_status_lbl;
 static lv_obj_t *s_batt_lbl;
 static lv_obj_t *s_call_btn, *s_call_lbl;
+static lv_obj_t *s_flash_btn, *s_flash_overlay;
+static bool s_flash_on;
 static lv_obj_t *s_mute_btn, *s_mute_lbl;
 static lv_obj_t *s_cap_card, *s_cap_lbl, *s_rev_lbl;
 
@@ -220,8 +223,15 @@ static tofu_frame_id_t select_tofu_frame(muse_mode_t mode, float now_s, float le
                                          bool petting, bool greeting)
 {
     if (petting) {
-        /* Touch reactions are shy and kiss only (Phase 2): no happy/hop pose. */
-        return (s_pet_kind % 2u) ? TOFU_FRAME_KISS_0 : TOFU_FRAME_SHY_0;
+        /* Shy/kiss play through their Canva frames (smooth, no hop). */
+        float dt = now_s - s_pet_start;
+        int step = (int)(dt * 5.0f);
+        if (s_pet_kind % 2u) {
+            static const tofu_frame_id_t kiss[] = {TOFU_FRAME_KISS_0, TOFU_FRAME_KISS_1, TOFU_FRAME_KISS_2, TOFU_FRAME_KISS_1};
+            return kiss[step < 0 ? 0 : step > 3 ? 3 : step];
+        }
+        static const tofu_frame_id_t shy[] = {TOFU_FRAME_SHY_0, TOFU_FRAME_SHY_1, TOFU_FRAME_SHY_2, TOFU_FRAME_SHY_3, TOFU_FRAME_SHY_2, TOFU_FRAME_SHY_1};
+        return shy[step < 0 ? 0 : step > 5 ? 5 : step];
     }
 
     switch (mode) {
@@ -242,7 +252,8 @@ static tofu_frame_id_t select_tofu_frame(muse_mode_t mode, float now_s, float le
         if (energy < 0.02f) {
             energy = 0.25f + 0.25f * sinf(now_s * 9.5f);
         }
-        if (energy >= 0.42f) return TOFU_FRAME_TALK_2;
+        if (energy >= 0.55f) return TOFU_FRAME_TALK_3;
+        if (energy >= 0.34f) return TOFU_FRAME_TALK_2;
         if (energy >= 0.14f) return TOFU_FRAME_TALK_1;
         return TOFU_FRAME_TALK_0;
     }
@@ -253,8 +264,14 @@ static tofu_frame_id_t select_tofu_frame(muse_mode_t mode, float now_s, float le
     default: {
         if (greeting) {
             float dt = now_s - s_greet_start;
-            if (dt < 0.7f) return TOFU_FRAME_WAKE_0;
-            return (((int)(dt * 5.0f)) & 1) ? TOFU_FRAME_WAVE_1 : TOFU_FRAME_WAVE_0;
+            if (dt < 0.7f) {
+                static const tofu_frame_id_t wake[] = {TOFU_FRAME_WAKE_0, TOFU_FRAME_WAKE_1, TOFU_FRAME_WAKE_2, TOFU_FRAME_WAKE_3};
+                int wi = (int)(dt * 6.0f); return wake[wi > 3 ? 3 : wi];
+            }
+            {
+                static const tofu_frame_id_t wave[] = {TOFU_FRAME_WAVE_0, TOFU_FRAME_WAVE_1, TOFU_FRAME_WAVE_2, TOFU_FRAME_WAVE_3, TOFU_FRAME_WAVE_2, TOFU_FRAME_WAVE_1};
+                return wave[((int)(dt * 6.0f)) % 6];
+            }
         }
         /* Natural blink every 4.4 s (half -> closed -> half over 0.24 s). */
         float phase = fmodf(now_s, 4.4f);
@@ -262,7 +279,10 @@ static tofu_frame_id_t select_tofu_frame(muse_mode_t mode, float now_s, float le
         if (phase > 4.16f && phase <= 4.22f) return TOFU_FRAME_BLINK_HALF;
         if (phase > 4.22f && phase <= 4.34f) return TOFU_FRAME_BLINK_CLOSED;
         if (phase > 4.34f) return TOFU_FRAME_BLINK_HALF;
-        return (((int)(now_s * 0.45f)) & 1) ? TOFU_FRAME_IDLE_1 : TOFU_FRAME_IDLE_0;
+        {
+            static const tofu_frame_id_t idle[] = {TOFU_FRAME_IDLE_0, TOFU_FRAME_IDLE_1, TOFU_FRAME_IDLE_2, TOFU_FRAME_IDLE_3, TOFU_FRAME_IDLE_2, TOFU_FRAME_IDLE_1};
+            return idle[((int)(now_s * 2.2f)) % 6];   /* gentle ping-pong sway */
+        }
     }
     }
 }
@@ -404,6 +424,17 @@ void muse_charm_ui_pet(float now_s)
     s_pet_until = now_s + 1.35f;
     s_pet_kind = (uint8_t)((s_pet_kind + 1u) % 2u);   /* shy, kiss, shy, ... */
 }
+
+static void flashlight_set(bool on)
+{
+    s_flash_on = on;
+    if (s_flash_overlay) lv_obj_set_flag(s_flash_overlay, LV_OBJ_FLAG_HIDDEN, !on);
+    if (muse_board && muse_board->set_brightness) {
+        muse_board->set_brightness(on ? 100 : muse_settings_brightness());
+    }
+    if (on) muse_state_poke();   /* stay awake while lit */
+}
+static void on_flash_clicked(lv_event_t *e) { (void)e; flashlight_set(!s_flash_on); }
 
 void muse_charm_ui_build(const muse_charm_cfg_t *cfg)
 {
@@ -598,6 +629,36 @@ void muse_charm_ui_build(const muse_charm_cfg_t *cfg)
     lv_obj_remove_flag(s_rev_lbl, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_align(s_rev_lbl, LV_ALIGN_BOTTOM_MID, 0, -22);
     lv_obj_add_flag(s_rev_lbl, LV_OBJ_FLAG_HIDDEN);
+
+    /* Flashlight: tap the sun button for a full-white max-brightness screen,
+     * tap anywhere on the white to turn it off (brightness restored). */
+    s_flash_btn = lv_obj_create(s_face);
+    lv_obj_remove_style_all(s_flash_btn);
+    lv_obj_remove_flag(s_flash_btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(s_flash_btn, 44, 44);
+    lv_obj_set_style_radius(s_flash_btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_flash_btn, lv_color_hex(s_pal->btn_bg), 0);
+    lv_obj_set_style_bg_opa(s_flash_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_flash_btn, 2, 0);
+    lv_obj_set_style_border_color(s_flash_btn, lv_color_hex(s_pal->pill_border), 0);
+    lv_obj_set_ext_click_area(s_flash_btn, 12);
+    lv_obj_align(s_flash_btn, LV_ALIGN_CENTER, 118, 92);
+    lv_obj_add_event_cb(s_flash_btn, on_flash_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *flash_lbl = lv_label_create(s_flash_btn);
+    lv_obj_set_style_text_font(flash_lbl, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(flash_lbl, lv_color_hex(s_pal->text), 0);
+    lv_label_set_text(flash_lbl, LV_SYMBOL_EYE_OPEN);
+    lv_obj_center(flash_lbl);
+
+    s_flash_overlay = lv_obj_create(s_face);
+    lv_obj_remove_style_all(s_flash_overlay);
+    lv_obj_set_size(s_flash_overlay, s_w, s_h);
+    lv_obj_center(s_flash_overlay);
+    lv_obj_set_style_bg_color(s_flash_overlay, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(s_flash_overlay, LV_OPA_COVER, 0);
+    lv_obj_add_event_cb(s_flash_overlay, on_flash_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(s_flash_overlay, LV_OBJ_FLAG_HIDDEN);
+    s_flash_on = false;
 }
 
 void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
@@ -607,6 +668,7 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
                         bool paired, const char *ble_name)
 {
     if (!s_face) return;
+    if (s_flash_on) muse_state_poke();
 
     if (s_greet_start < 0.0f) {
         s_greet_start = now_s;
@@ -672,6 +734,19 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
     (void)greeting;
 #endif
 
+    /* Smooth motion: ease position/aura toward targets instead of snapping
+     * with the audio level (level itself is EMA-smoothed first). */
+    {
+        static float s_level_smooth, s_tx_f, s_ty_f, s_aura_f;
+        static bool s_smooth_init;
+        if (!s_smooth_init) { s_tx_f = tx; s_ty_f = ty; s_aura_f = aura_d; s_smooth_init = true; }
+        s_level_smooth += (level - s_level_smooth) * 0.25f;
+        (void)s_level_smooth;
+        s_tx_f += (tx - s_tx_f) * 0.35f;
+        s_ty_f += (ty - s_ty_f) * 0.35f;
+        s_aura_f += (aura_d - s_aura_f) * 0.25f;
+        tx = (int)lroundf(s_tx_f); ty = (int)lroundf(s_ty_f); aura_d = (int)lroundf(s_aura_f);
+    }
     if (tx != s_last_tofu_x || ty != s_last_tofu_y) {
         s_last_tofu_x = tx;
         s_last_tofu_y = ty;

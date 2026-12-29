@@ -10,6 +10,8 @@ extern "C" {
 typedef enum {
     TOFU_FRAME_IDLE_0,
     TOFU_FRAME_IDLE_1,
+    TOFU_FRAME_IDLE_2,
+    TOFU_FRAME_IDLE_3,
     TOFU_FRAME_BLINK_HALF,
     TOFU_FRAME_BLINK_CLOSED,
     TOFU_FRAME_LISTEN_0,
@@ -17,17 +19,29 @@ typedef enum {
     TOFU_FRAME_TALK_0,
     TOFU_FRAME_TALK_1,
     TOFU_FRAME_TALK_2,
+    TOFU_FRAME_TALK_3,
     TOFU_FRAME_THINK_0,
     TOFU_FRAME_THINK_1,
     TOFU_FRAME_THINK_2,
     TOFU_FRAME_WAVE_0,
     TOFU_FRAME_WAVE_1,
+    TOFU_FRAME_WAVE_2,
+    TOFU_FRAME_WAVE_3,
     TOFU_FRAME_HAPPY_0,
     TOFU_FRAME_HAPPY_1,
     TOFU_FRAME_SHY_0,
+    TOFU_FRAME_SHY_1,
+    TOFU_FRAME_SHY_2,
+    TOFU_FRAME_SHY_3,
     TOFU_FRAME_KISS_0,
+    TOFU_FRAME_KISS_1,
+    TOFU_FRAME_KISS_2,
     TOFU_FRAME_SLEEPY_0,
+    TOFU_FRAME_SLEEPY_1,
     TOFU_FRAME_WAKE_0,
+    TOFU_FRAME_WAKE_1,
+    TOFU_FRAME_WAKE_2,
+    TOFU_FRAME_WAKE_3,
     TOFU_FRAME_COUNT
 } tofu_frame_id_t;
 
@@ -40,8 +54,8 @@ typedef struct {
     uint32_t rle_size;
 } tofu_sprite_frame_t;
 
-#define TOFU_SPRITE_MAX_W 181
-#define TOFU_SPRITE_MAX_H 310
+#define TOFU_SPRITE_MAX_W 151
+#define TOFU_SPRITE_MAX_H 316
 
 extern const tofu_sprite_frame_t g_tofu_frames[TOFU_FRAME_COUNT];
 
