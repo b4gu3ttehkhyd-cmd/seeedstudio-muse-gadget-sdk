@@ -249,7 +249,13 @@ const char *muse_voice_where(uint32_t *ms)
     return at;
 }
 
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+#define MAX_SECS 600   /* Notes/voice record until Jeffrey stops; 10 min safety cap only */
+#else
 #define MAX_SECS 15
+#endif
+#define REC_KEEP_SECS 15   /* PSRAM staging/fallback kept whole; longer notes stream live */
+#define REC_KEEP_FRAMES (MUSE_AUDIO_RATE * REC_KEEP_SECS)
 #define TAIL_FRAMES (MUSE_AUDIO_RATE * 12 / 100)   /* capture lag + poll interval, stops before the release click */
 /* A press's capture for a musegadgets client
  * goes on ~200 ms after the release (button_up), then its last frame, then
@@ -316,6 +322,7 @@ _Static_assert(PRE_CHUNKS * MUSE_AUDIO_CHUNK * 1000 / MUSE_AUDIO_RATE >= HOLD_MS
 #define REPLY_COMPLETE_HOLD_MS 300              /* a finished reply's full ring stays up this long */
 #define REPLY_COMPLETE_POLL_MS 10
 #define REPLY_AUDIO_GAP_US 200000   /* tolerate brief decoder/network gaps and the speaker's DMA tail */
+#define REPLY_STALL_US (120LL * 1000000) /* no event/audio this long: never sit on thinking forever */
 
 static QueueHandle_t s_queue;
 static uint32_t s_press_input_epoch;
@@ -494,6 +501,7 @@ static bool s_live = true;
 static bool s_fail_caption;   /* the idle caption is a failed turn's */
 static bool s_fail_away;      /* and Muse has been out of reach since */
 static bool s_tried;     /* it went to Muse */
+static bool s_rec_partial; /* streamed past the kept buffer: never resend the tail as a whole note */
 
 typedef struct {
     int16_t *pcm;
@@ -617,6 +625,8 @@ void muse_voice_send_photo(char *jpeg_base64)
 {
     char *old = atomic_exchange(&s_gallery_photo, jpeg_base64);
     free(old);
+    muse_state_set_asleep(false); /* a tap is a wake: never sit queued in rest */
+    muse_state_nudge();
 }
 static muse_input_event_t s_stashed_start_call;
 static bool s_stashed_start_call_valid;
@@ -815,7 +825,7 @@ static bool hold_gate(bool buzz)
 
 /* Level stats of a recording, gathered chunk by chunk for the log. */
 typedef struct {
-    double acc;
+    uint64_t acc;
     size_t frames;
     int peak, clipped;
     float floor_db;
@@ -842,17 +852,17 @@ static void keep(rec_stats_t *st, const int16_t *pcm, size_t n)
 {
     size_t half = n / 2;
     for (size_t h = 0, i = 0; h < 2; h++) {
-        double before = st->acc;
+        uint64_t before = st->acc;
         size_t end = h ? n : half;
         for (; i < end; i++) {
             int v = abs(pcm[i]);
             st->peak = v > st->peak ? v : st->peak;
             st->clipped += v >= 32000;
-            st->acc += (double)pcm[i] * pcm[i];
+            st->acc += (uint64_t)((int32_t)pcm[i] * pcm[i]);
         }
         size_t len = h ? n - half : half;
         if (len) {
-            mg_loud1s_push(&st->loud, (uint32_t)((st->acc - before) / (double)len));
+            mg_loud1s_push(&st->loud, (uint32_t)((st->acc - before) / len));
         }
     }
     st->frames += n;
@@ -908,6 +918,17 @@ static void take(rec_stats_t *st, const int16_t *pcm)
             muse_hatch_turn_audio(pcm, MUSE_AUDIO_CHUNK);
         }
         return;
+    }
+    if (s_rec_n + MUSE_AUDIO_CHUNK > REC_KEEP_FRAMES) {
+        feed_live();
+        if (s_live && s_sent == s_rec_n) {
+            s_rec_n = s_sent = 0;   /* all streamed: reuse the staging buffer (optimize: no giant PSRAM note) */
+            s_rec_partial = true;
+        } else {
+            s_rec_partial = true;
+            if (s_live && s_sent == s_rec_n) muse_hatch_turn_audio(pcm, MUSE_AUDIO_CHUNK);
+            return;   /* offline/behind: kept copy truncates, recording itself continues */
+        }
     }
     memcpy(s_rec + s_rec_n, pcm, MUSE_AUDIO_CHUNK * sizeof(int16_t));
     s_rec_n += MUSE_AUDIO_CHUNK;
@@ -971,6 +992,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
     s_button_recording = !seeded;
 #endif
     s_rec_n = s_sent = 0;
+    s_rec_partial = false;
     s_live = s_tried = false;
     if (!s_rec || (muse_hatch_ready() && !s_held_count)) {
         go_live();
@@ -1068,7 +1090,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
             ESP_LOGI(TAG, "Muse in reach: streaming the note so far");
             go_live();
         }
-        muse_state_set_progress((float)n / MAX_FRAMES);
+        if (tick) muse_state_set_progress((float)(n % (MUSE_AUDIO_RATE * 60)) / (MUSE_AUDIO_RATE * 60));
         if (!heard && ok && tick) {
 #if CONFIG_MUSE_PHOTO_NOTES
             if ((photo = muse_photo_note_label())) {
@@ -1124,7 +1146,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
         tl += snprintf(tail + tl, sizeof(tail) - tl, " %.0f", st.tail_db[i % 25]);
     }
     ESP_LOGI(TAG, "end levels:%s", tail);
-    float rms_db = st.frames ? 10.0f * log10f((float)(st.acc / st.frames / (32768.0 * 32768.0)) + 1e-10f) : -100.0f;
+    float rms_db = st.frames ? 10.0f * log10f((float)((double)st.acc / st.frames / (32768.0 * 32768.0)) + 1e-10f) : -100.0f;
     char loud[28] = "";
     float loud_db;
     s_record_measured = mg_loud1s_db(&st.loud, &loud_db);
@@ -1164,11 +1186,13 @@ static bool hatch_reply(bool *delivered, const char *opening)
     float progress = 0;
     int64_t t0 = esp_timer_get_time();
     int64_t last_audio_us = t0;
+    int64_t last_progress_us = t0;
     *delivered = false;
     for (;;) {
         muse_state_poke();   /* an active turn is activity: no auto-sleep mid-reply (#286) */
         muse_hatch_ev_t ev;
         while ((ev = muse_hatch_turn_event(text, sizeof(text))) != MUSE_HATCH_EV_NONE) {
+            last_progress_us = esp_timer_get_time();
             switch (ev) {
             case MUSE_HATCH_EV_HEARD:
                 if (!speaking && !replied) {
@@ -1237,6 +1261,7 @@ static bool hatch_reply(bool *delivered, const char *opening)
             muse_state_set_level(muse_audio_level(buf, n));
             muse_audio_write(buf, n);
             last_audio_us = esp_timer_get_time();
+            last_progress_us = last_audio_us;
             played += n;
         } else if (done) {
             atomic_store(&s_reply_waiting, true);
@@ -1271,6 +1296,18 @@ static bool hatch_reply(bool *delivered, const char *opening)
                 ESP_LOGI(TAG, "reply progress: message %d, %d%% (PCM cursor %.2fs)",
                          message, percent, (double)played / MUSE_AUDIO_RATE);
             }
+        }
+        if (!done && esp_timer_get_time() - last_progress_us >= REPLY_STALL_US) {
+            ESP_LOGW(TAG, "reply stalled: no event/audio for %llds", (long long)(REPLY_STALL_US / 1000000));
+            atomic_store(&s_reply_waiting, false);
+            muse_hatch_turn_cancel();
+            muse_state_set_progress(0);
+            muse_state_set_level(0);
+            muse_wakeword_set_playback(false);
+            go_idle("No reply - try again");
+            s_fail_caption = true;
+            s_fail_away = false;
+            return false;
         }
         /* The page being said, or before the speech the reply's opening page. */
         if ((speaking || replied) && muse_hatch_turn_caption(played, page, sizeof(page))) {
@@ -1937,6 +1974,7 @@ static bool finish_note(void)
             return false;
         }
 #endif
+        if (s_rec_partial) { drop_rec(); go_idle("Note too long to save"); return interrupted; }
         hold_rec(s_tried);
         return interrupted;
     }
@@ -1974,7 +2012,7 @@ static bool can_record(void)
         s_next_send_us = 0;   /* the saved ones go first, right after */
     }
     s_rec_owner = atomic_load(&s_notes_owner);   /* the owner this recording is for */
-    s_rec = heap_caps_malloc(MAX_FRAMES * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_rec = heap_caps_malloc(REC_KEEP_FRAMES * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_rec) {
         ESP_LOGE(TAG, "no memory to keep a note");
     }
@@ -2843,7 +2881,7 @@ static void voice_task(void *arg)
              * does the wake word opt-in. Not muse_wakeword_listening(): it
              * reads false while resting, and briefly after a reply until the
              * wake task applies playback off. */
-            bool rest = asleep && battery && !s_chirp && !s_ding && !s_mp3test && !s_loopback && !client_playing() &&
+            bool rest = asleep && battery && !atomic_load(&s_gallery_photo) && !s_chirp && !s_ding && !s_mp3test && !s_loopback && !client_playing() &&
                         !muse_wakeword_enabled();
 #if HOLD_NOTES
             /* A press goes first: send_held() leaves it queued and returns

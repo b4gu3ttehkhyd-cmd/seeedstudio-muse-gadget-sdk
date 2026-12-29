@@ -706,11 +706,11 @@ float muse_audio_dbfs(const int16_t *mono, size_t frames)
     if (!frames) {
         return -100.0f;
     }
-    double acc = 0;
+    uint64_t acc = 0;   /* integer sum: no soft-double per sample (optimize) */
     for (size_t i = 0; i < frames; i++) {
-        acc += (double)mono[i] * mono[i];
+        acc += (uint64_t)((int32_t)mono[i] * mono[i]);
     }
-    float db = to_db(acc / frames);
+    float db = to_db((double)acc / frames);
     return db < -100.0f ? -100.0f : db;
 }
 
