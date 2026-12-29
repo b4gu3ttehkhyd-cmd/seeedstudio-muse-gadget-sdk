@@ -169,7 +169,7 @@ static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP
  * server transcribes it. Set to 0 to stream to /api/voice/dictation instead.
  */
 #define VOICE_NOTE 1
-#define NOTE_MAX_BYTES (MIC_RATE * 2 * 20) /* 20 s of 16 kHz PCM; Muse stops at 15 */
+#define NOTE_MAX_BYTES (MIC_RATE * 2 * 600) /* 600 s safety cap, matching record()'s MAX_SECS; chunks stream, nothing is held whole */
 #define NOTE_PART_BYTES (DICT_CHUNK_BYTES / 4 * 3)   /* staged PCM that base64s to one body chunk */
 
 #define MAX_MSGS 8
@@ -368,6 +368,26 @@ struct pending_t {
  * there (the AIPI), so Wi-Fi setup and TLS have the internal RAM. */
 EXT_RAM_BSS_ATTR static turn_t s_turn;
 EXT_RAM_BSS_ATTR static pending_t s_pending;
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+/* Main-chat rows already shown on the Charm, so a row repeated after a
+ * reconnect (or a device reply's row arriving after its turn) never
+ * plays twice. RAM only: live chat is fetched over Wi-Fi, not stored. */
+static char s_live_seen[16][80];
+static int s_live_seen_next;
+static bool live_seen(const char *id)
+{
+    for (auto &seen : s_live_seen) {
+        if (id && !strcmp(seen, id)) return true;
+    }
+    return false;
+}
+static void live_remember(const char *id)
+{
+    if (!id || !id[0] || live_seen(id)) return;
+    strlcpy(s_live_seen[s_live_seen_next], id, sizeof(s_live_seen[0]));
+    s_live_seen_next = (s_live_seen_next + 1) % 16;
+}
+#endif
 static muse_options_t *s_option_send, *s_option_save;
 static bool s_option_sending;
 static int64_t s_option_state_us;
@@ -1362,6 +1382,9 @@ static void turn_reset_streams(void)
 
 static void turn_finish(void)
 {
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    for (int i = 0; i < s_turn.nmsgs; i++) live_remember(s_turn.msgs[i].id);
+#endif
     if (s_option_sending) {
         muse_options_result(s_option_send->generation, MUSE_OPTIONS_UNCERTAIN, false,
                             "Check the Muse app before answering again.");
@@ -2350,15 +2373,30 @@ static const char *reply_text(cJSON *payload, const char *id, char **owned)
 /* With no turn running: Muse's status, and the reply of a request still waiting on it. */
 static void pending_event(const char *event, cJSON *payload, cJSON *line)
 {
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    /* Live main chat on the Charm: a message Tofu sends even when nobody
+     * called (check-backs, proactive messages) is held and read/shown
+     * like a late reply. No storage: it arrives over the Wi-Fi
+     * subscription and plays once. */
+    bool live = !s_pending.active;
+#else
+    bool live = false;
     if (!s_pending.active) {
         return;
     }
+#endif
     const char *parent = parent_id(payload);
     /* The request, or one of its messages (a reply to a reply). */
     bool ours = parent && parent[0] &&
                 (!strcmp(parent, s_pending.ids[0]) || !strcmp(parent, s_pending.ids[1]) || pending_played(parent) ||
                  pending_held(parent));
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    live = live || !ours;   /* also while a detached reply is pending */
+#endif
     bool status = !strcmp(event, "agent.status") || !strcmp(event, "task.status");
+    if (live && status) {
+        return;   /* presence already shows main-chat status */
+    }
     if (status && parent && parent[0] && !ours) {
         return;   /* another request's status */
     }
@@ -2371,7 +2409,10 @@ static void pending_event(const char *event, cJSON *payload, cJSON *line)
     }
     const char *id = msg_id(payload, line);
     /* An id too long for a turn's message couldn't be played as itself. */
-    if (!ours || !id || strlen(id) >= sizeof(msg_t::id) || pending_played(id) || pending_held(id) ||
+    if ((!ours && !live) || !id || strlen(id) >= sizeof(msg_t::id) || pending_played(id) || pending_held(id) ||
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        live_seen(id) ||
+#endif
         cJSON_GetArraySize(s_pending.replies) >= MAX_MSGS ||
         cJSON_IsFalse(cJSON_GetObjectItem(payload, "display_text_ready"))) {
         return;
@@ -2402,7 +2443,11 @@ static void pending_event(const char *event, cJSON *payload, cJSON *line)
     free(kept);
     free(owned);
     if (row && cJSON_AddItemToArray(s_pending.replies, row)) {
-        ESP_LOGI(TAG, "the reply to a request that outlived its turn has come: holding it for the voice task");
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        live_remember(id);
+#endif
+        if (live) ESP_LOGI(TAG, "a main-chat message has come: holding it for the Charm");
+        else ESP_LOGI(TAG, "the reply to a request that outlived its turn has come: holding it for the voice task");
         s_incoming = true;
     } else {
         cJSON_Delete(row);
@@ -2488,6 +2533,9 @@ static void incoming_play(uint32_t gen)
         return;
     }
     memcpy(s_turn.user_ids, s_pending.ids, sizeof(s_turn.user_ids));
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    muse_history_add_user(s_turn.review, "(main chat)");
+#endif
     s_turn.phase = P_WAIT_REPLY;
     s_turn.chat_posted = s_turn.acked = s_turn.incoming = true;
     s_turn.agent_busy = s_pending.busy;
@@ -2563,8 +2611,21 @@ static void on_event(cJSON *line)
         return;
     }
     if (s_turn.phase != P_WAIT_REPLY) {
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        pending_event(event, payload, line);   /* live main chat while recording: plays after */
+#endif
         return;
     }
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    if (!strcmp(event, "message.assistant")) {
+        const char *parent = parent_id(payload);
+        bool ours = !parent || !parent[0] || is_user_id(parent) || find_msg(parent) >= 0;
+        if (!ours) {
+            pending_event(event, payload, line);   /* another main-chat message: after this reply */
+            return;
+        }
+    }
+#endif
     bool was = s_turn.agent_busy;
     if (agent_status(event, payload, &s_turn.agent_busy)) {
         if (s_turn.text && s_turn.agent_busy != was) {
@@ -2909,7 +2970,7 @@ static void check_turn(void)
             break;
         }
     }
-    if (t - s_turn.start_us > (text ? TEXT_TURN_CAP_US : TURN_CAP_US)) {
+    if (t - (text ? s_turn.start_us : s_turn.chat_us) > (text ? TEXT_TURN_CAP_US : TURN_CAP_US)) {
         ESP_LOGW(TAG, "turn hit the time cap");
         /* A voice turn that waited out the cap on a busy agent got no reply at all. */
         if (!text && !s_turn.nmsgs) {
@@ -3516,7 +3577,11 @@ static void hatch_task(void *arg)
         int64_t t = now_us();
         if (t - s_conn.last_rx_us > DEAD_US) {
             drop_connection("server went quiet");
-        } else if (s_turn.phase == P_IDLE && !call_busy() && !s_pending.active && !muse_options_waiting() && t - s_conn.last_use_us > IDLE_CLOSE_US) {
+        } else if (s_turn.phase == P_IDLE && !call_busy() && !s_pending.active && !muse_options_waiting() && t - s_conn.last_use_us > IDLE_CLOSE_US
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+                   && false   /* live main chat: keep the Wi-Fi subscription up */
+#endif
+                   ) {
             disconnect("idle");
             muse_hatch_report(MUSE_HATCH_UNTESTED, "");
             s_auto_next_us = INT64_MAX;   /* the next turn connects */

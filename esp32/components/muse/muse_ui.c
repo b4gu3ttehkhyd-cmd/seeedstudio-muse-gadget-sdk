@@ -390,8 +390,9 @@ static void turn_dot_sync(void)
     if (s_avatar_up && s_avatar_std) {
         kind = MUSE_TURN_DOT_OFF;   /* Muse's own thinking and speaking show it */
     }
-    /* No dot in a realtime voice call: its screens stay as the call has them. */
-    bool in_call = muse_voice_in_call();
+    /* No dot in a realtime voice call: its screens stay as the call has them.
+     * A PTT turn is not shown as a call, so its dot stays. */
+    bool in_call = muse_voice_in_call() && !muse_voice_ptt_call();
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
     in_call = in_call || muse_call_active();
 #endif
@@ -4254,7 +4255,7 @@ static void frame_tick_body(void)
         muse_power_t pw = muse_state_power();
         muse_mode_t charm_mode = (mode == MUSE_MODE_SPEAKING && muse_voice_reply_waiting()) ? MUSE_MODE_IDLE : mode;
         muse_charm_ui_tick(charm_mode, now, s_level, muse_state_happiness(),
-                           muse_voice_in_call(), muse_voice_call_view() == MUSE_VOICE_VIEW_WORKING,
+                           muse_voice_in_call() && !muse_voice_ptt_call(),   /* PTT is a turn, not a call: no Live/end-call face */ muse_voice_call_view() == MUSE_VOICE_VIEW_WORKING,
                            shown, rev_pos, ws.state == MUSE_WIFI_CONNECTED,
                            pw.battery_pct, pw.usb, pw.charging, muse_settings_speaker_on(),
                            hs.state != MUSE_HATCH_NOT_SET, bs.name);

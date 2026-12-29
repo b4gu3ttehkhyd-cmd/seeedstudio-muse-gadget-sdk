@@ -445,7 +445,7 @@ const char *muse_voice_call_label(void)
     case MUSE_VOICE_VIEW_THINKING:   /* never a text label for a turn's state */
     case MUSE_VOICE_VIEW_WORKING:    /* Muse still on it (#278): the face shows it */
     case MUSE_VOICE_VIEW_SPEAKING: return "";
-    case MUSE_VOICE_VIEW_ENDING: return "Ending call";
+    case MUSE_VOICE_VIEW_ENDING: return "";   /* PTT never shows as a call ending */
     default: return NULL;
     }
 }
@@ -502,10 +502,7 @@ static bool s_fail_caption;   /* the idle caption is a failed turn's */
 static bool s_fail_away;      /* and Muse has been out of reach since */
 static bool s_tried;     /* it went to Muse */
 static bool s_rec_partial; /* streamed past the kept buffer: never resend the tail as a whole note */
-static atomic_bool s_notes_mode;  /* Notes record: buffer, send only on Stop */
-static uint8_t *s_adpcm;          /* ADPCM note buffer (8 KB/s), PSRAM */
-static size_t s_adpcm_frames, s_adpcm_cap_frames;
-static muse_adpcm_t s_adpcm_enc;
+static atomic_bool s_notes_mode;  /* Notes record: stream chunks, quiet until Stop */
 void muse_voice_notes_record(bool on) { atomic_store(&s_notes_mode, on); }
 
 typedef struct {
@@ -918,14 +915,6 @@ static void take(rec_stats_t *st, const int16_t *pcm)
 {
     if (hands_free_off()) return;
     keep(st, pcm, MUSE_AUDIO_CHUNK);
-    if (s_adpcm) {   /* Notes record: local only, nothing sent until Stop */
-        if (s_adpcm_frames + MUSE_AUDIO_CHUNK <= s_adpcm_cap_frames) {
-            muse_adpcm_encode_block(&s_adpcm_enc, pcm, MUSE_AUDIO_CHUNK,
-                                    s_adpcm + s_adpcm_frames / 2);
-            s_adpcm_frames += MUSE_AUDIO_CHUNK;
-        }
-        return;
-    }
     if (!s_rec) {
         if (s_live) {
             muse_hatch_turn_audio(pcm, MUSE_AUDIO_CHUNK);
@@ -1007,18 +996,12 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
     s_rec_n = s_sent = 0;
     s_rec_partial = false;
     s_live = s_tried = false;
-    if (atomic_load(&s_notes_mode) && !seeded) {
-        /* Buffer the whole note locally as ADPCM; send+transcribe on Stop. */
-        static const size_t try_bytes[] = {1536 * 1024, 1024 * 1024, 768 * 1024, 512 * 1024};
-        s_adpcm = NULL; s_adpcm_frames = 0; s_adpcm_cap_frames = 0;
-        memset(&s_adpcm_enc, 0, sizeof(s_adpcm_enc));
-        for (size_t i = 0; i < sizeof(try_bytes) / sizeof(try_bytes[0]) && !s_adpcm; i++) {
-            s_adpcm = heap_caps_malloc(try_bytes[i], MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            if (s_adpcm) s_adpcm_cap_frames = try_bytes[i] * 2;
-        }
-        ESP_LOGI(TAG, "notes record buffered locally, cap %.0fs", (double)s_adpcm_cap_frames / MUSE_AUDIO_RATE);
-    }
-    if (!s_adpcm && (!s_rec || (muse_hatch_ready() && !s_held_count))) {
+    /* Notes record streams chunks to Muse as they are captured, like a
+     * voice note, but the request body stays open until Stop: Muse holds
+     * the audio and cannot transcribe or reply before then. Only the
+     * 15 s staging buffer is kept on-device, so length is no longer
+     * bounded by PSRAM (MAX_SECS safety cap only). */
+    if (!s_rec || (muse_hatch_ready() && !s_held_count)) {
         go_live();
     }
 #if CONFIG_MUSE_PHOTO_NOTES
@@ -1029,7 +1012,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
         muse_state_set_caption("%s", photo);
     } else
 #endif
-    muse_state_set_caption(s_live ? "" : "Recording...");   /* no "Listening" text: the ring says it */
+    muse_state_set_caption(atomic_load(&s_notes_mode) ? "Recording note - tap Stop" : s_live ? "" : "Recording...");   /* no "Listening" text: the ring says it */
     bool heard = false, ok = true;
     char heard_text[512] = "";
     bool gave_up = false;   /* Muse failed this note: it's kept, and goes later */
@@ -1071,7 +1054,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
     size_t pre = n;
     bool released = false;
     size_t at_release = 0;
-    size_t stop_at = s_adpcm && s_adpcm_cap_frames < MAX_FRAMES ? s_adpcm_cap_frames : MAX_FRAMES;
+    size_t stop_at = MAX_FRAMES;
     while (n + MUSE_AUDIO_CHUNK <= stop_at && !hands_free_off()) {
         if (muse_audio_read(s_chunk, MUSE_AUDIO_CHUNK) != ESP_OK) {
             s_capture_failed = !released;
@@ -1092,7 +1075,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
          * kept note goes later, or without one the failure is the caption. */
         muse_hatch_ev_t ev;
         while (s_live && (ev = muse_hatch_turn_event(text, sizeof(text))) != MUSE_HATCH_EV_NONE) {
-            if (ev == MUSE_HATCH_EV_HEARD && text[0]) {
+            if (ev == MUSE_HATCH_EV_HEARD && text[0] && !atomic_load(&s_notes_mode)) {
                 heard = true;
                 strlcpy(heard_text, text, sizeof(heard_text));
                 muse_state_set_caption("%s", text);
@@ -1110,7 +1093,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
         }
         n += MUSE_AUDIO_CHUNK;
         bool tick = n % (MUSE_AUDIO_CHUNK * 5) == 0;
-        if (tick && !s_adpcm && s_rec && !s_live && !gave_up && !s_held_count && muse_hatch_ready() && rec_owner_current()) {
+        if (tick && s_rec && !s_live && !gave_up && !s_held_count && muse_hatch_ready() && rec_owner_current()) {
             ESP_LOGI(TAG, "Muse in reach: streaming the note so far");
             go_live();
         }
@@ -1122,7 +1105,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
             } else
 #endif
             /* The format is the caption's own text, for its translation (muse_lang.c). */
-            muse_state_set_caption(s_live ? " %.1fs" : "Recording %.1fs", (double)n / MUSE_AUDIO_RATE);
+            muse_state_set_caption(atomic_load(&s_notes_mode) ? "Recording note %.1fs" : s_live ? " %.1fs" : "Recording %.1fs", (double)n / MUSE_AUDIO_RATE);
         }
         /*
          * Capture runs 60-80 ms behind real time and people let go on their
@@ -1159,7 +1142,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
         muse_wakeword_turn_ended();   /* the cap or a failure ended it, not the glue */
     }
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
-    if (heard_text[0]) muse_notes_add(heard_text);   /* transcript saved to Notes page */
+    if (heard_text[0] && !atomic_load(&s_notes_mode)) muse_notes_add(heard_text);   /* Notes: added after Stop, in hatch_reply */
 #endif
     *held = (released ? at_release : n) - pre;
 
@@ -1610,9 +1593,6 @@ static void drop_rec(void)
 {
     free(s_rec);
     s_rec = NULL;
-    free(s_adpcm);
-    s_adpcm = NULL;
-    s_adpcm_frames = s_adpcm_cap_frames = 0;
 }
 
 #if HOLD_NOTES
@@ -1962,33 +1942,11 @@ static bool held_due(void)
  * or if it can't go now it's saved to send later. Returns true if a press
  * interrupted the reply.
  */
-static bool finish_note(void)
+static bool finish_note_inner(void)
 {
     bool delivered;
-    if (s_adpcm) {
-        /* Stop pressed: now send the buffered note, then transcribe/reply. */
-        muse_state_set_mode(MUSE_MODE_THINKING);
-        muse_state_set_caption("Sending note");
-        go_live();
-        muse_adpcm_t dec = {0};
-        static int16_t buf[MUSE_AUDIO_CHUNK];
-        for (size_t off = 0; off + MUSE_AUDIO_CHUNK <= s_adpcm_frames; off += MUSE_AUDIO_CHUNK) {
-            muse_adpcm_decode_block(&dec, s_adpcm + off / 2, MUSE_AUDIO_CHUNK, buf);
-            size_t sent = 0;
-            while (sent < MUSE_AUDIO_CHUNK) {
-                size_t n = muse_hatch_turn_audio_wait(buf + sent, MUSE_AUDIO_CHUNK - sent, 100);
-                if (!n) break;
-                sent += n;
-            }
-        }
-        muse_hatch_turn_end();
-        muse_audio_chirp(0);
-        bool interrupted = hatch_reply(&delivered, "Sending note");
-        free(s_adpcm); s_adpcm = NULL; s_adpcm_frames = s_adpcm_cap_frames = 0;
-        atomic_store(&s_notes_mode, false);
-        drop_rec();
-        return interrupted;
-    }
+    /* Stop pressed: closing the streamed request is what lets Muse
+     * transcribe and reply; nothing was processed before this. */
 #if CONFIG_MUSE_PHOTO_NOTES
     if (s_live) {
         muse_photo_note_wait();   /* the press's photo goes up with the note's end */
@@ -2036,6 +1994,13 @@ static bool finish_note(void)
     muse_hatch_turn_end();   /* before the chirp, which takes ~90 ms */
     muse_audio_chirp(0);
     return hatch_reply(&delivered, "Sending voice note");
+}
+
+static bool finish_note(void)
+{
+    bool interrupted = finish_note_inner();
+    atomic_store(&s_notes_mode, false);   /* hatch_reply already saved the transcript */
+    return interrupted;
 }
 
 /*
@@ -2192,7 +2157,7 @@ static void call_input(call_ui_t *c)
         muse_voice_call_end();
         muse_state_set_level(0);
         call_view(MUSE_VOICE_VIEW_ENDING);
-        muse_state_set_caption("Hanging up...");
+        muse_state_set_caption(c->ptt ? "" : "Hanging up...");   /* PTT: no call wording */
     }
 }
 
@@ -3109,7 +3074,7 @@ static void voice_task(void *arg)
             synthetic = ev_synthetic(&ev);
         }
         s_barge_owed = true;   /* this press is being decided: its touch-down's pause is ours to end */
-        bool ptt = muse_voice_ptt_enabled();
+        bool ptt = muse_voice_ptt_enabled() && !atomic_load(&s_notes_mode);   /* Notes record: a note, never a call */
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
         /* The voice transport, picked at the press: the BLE client, the
          * offline queue, or Muse over Wi-Fi. With none the mic never opens. */
@@ -3253,6 +3218,7 @@ static void voice_task(void *arg)
 #endif
         muse_input_clear_call_pending(s_press_mark);
         if (!can_record()) {
+            atomic_store(&s_notes_mode, false);
             pending_down = false;
             if (synthetic) muse_wakeword_turn_ended();
             pre_reset();
@@ -3289,6 +3255,7 @@ static void voice_task(void *arg)
         note_toggled(false);
         pending_down = false;
         if (held < MIN_HELD_FRAMES && !gated) {
+            atomic_store(&s_notes_mode, false);
             /* Only a press that interrupted a reply gets here undecided: it's
              * judged by what it held before its release. */
             muse_hatch_turn_cancel();
@@ -3312,6 +3279,7 @@ static void voice_task(void *arg)
             continue;
         }
         if (!ok) {
+            atomic_store(&s_notes_mode, false);
             pre_reset();
             go_idle(why);   /* Muse failed it while recording */
             continue;
@@ -3321,6 +3289,7 @@ static void voice_task(void *arg)
              * cancelled before its end goes up, so Muse never gets a
              * note; the kept copy is dropped, not saved for later. */
             ESP_LOGI(TAG, "silent hold (loud1s %.1f dBFS): nothing sent", (double)s_record_loud_db);
+            atomic_store(&s_notes_mode, false);
             muse_hatch_turn_cancel();
             drop_rec();
             pre_reset();
