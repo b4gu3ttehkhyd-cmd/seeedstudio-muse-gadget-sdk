@@ -49,6 +49,7 @@ BUILDS = {
     "avatar": ["CONFIG_MUSE_AVATAR_SYNC"],
     "apps and avatar": ["CONFIG_MUSE_WASM_APPS", "CONFIG_MUSE_AVATAR_SYNC"],
     "face-only pixel pack": ["CONFIG_MUSE_PIXEL_AVATAR"],
+    "watcher gallery": ["CONFIG_MUSE_WATCHER_CAMERA"],
     "WG1200": ["CONFIG_MUSE_BOARD_WXM_WG1200"],
     "Muse UI, wake word and photo notes": ["CONFIG_MUSE_ENABLED", "CONFIG_MUSE_WAKEWORD_ENABLE", "CONFIG_MUSE_PHOTO_NOTES"],
 }

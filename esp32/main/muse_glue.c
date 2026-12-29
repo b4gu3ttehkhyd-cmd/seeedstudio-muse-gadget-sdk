@@ -76,7 +76,9 @@
 #include "muse_link.h"
 #include "muse_mem.h"
 #include "muse_settings.h"
-#include "muse_settings_ui.h"
+#if !CONFIG_MUSE_UI_FREEINK
+#include "muse_settings_ui.h"   /* LVGL only; e-paper builds use FreeInk and have no lvgl.h */
+#endif
 #include "muse_state.h"
 #if CONFIG_MUSE_WATCHER_CAMERA
 #include "boards/watcher_camera.h"
@@ -98,6 +100,7 @@ static void glue_press(muse_press_t src) {
 
 static const char *TAG = "link.muse";
 
+#if !CONFIG_MUSE_UI_FREEINK
 /* Settings > About > Check for update (muse_settings_ui.h): phone-only
  * OTA from the latest GitHub release's muse-gadget.bin asset. The
  * release flow is: publish a release with that exact asset name; the
@@ -138,6 +141,7 @@ bool muse_settings_ui_gallery_persisted(void) {
     return true;
 #endif
 }
+#endif /* !CONFIG_MUSE_UI_FREEINK */
 
 #define BIT_STORAGE     BIT0    // NVS + identity ready: Muse may start
 #define BIT_LINK        BIT1    // boot connect done: Muse may use the radios
