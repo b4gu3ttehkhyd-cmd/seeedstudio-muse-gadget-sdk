@@ -66,6 +66,9 @@ bool muse_review_active(void);
 #define MUSE_NOTES_MAX 16
 #define MUSE_NOTE_CAP 512
 void muse_history_add_user(uint32_t turn, const char *text);
+/* A reply for the history/Chat page only (no latest-reply overwrite);
+ * an identical reply already in the slot is not added twice. */
+void muse_history_add_reply(uint32_t turn, const char *text);
 void muse_notes_add(const char *text);
 /* Newest first: index 0 is the most recent. Either out may be NULL. */
 int muse_history_count(void);

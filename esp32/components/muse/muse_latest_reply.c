@@ -24,6 +24,7 @@
 #include "esp_log.h"
 #include "muse_lang.h"
 #include "muse_review.h"
+#include "muse_chat.h"
 #include "muse_text.h"
 #include "muse_state.h"
 #include "muse_ui.h"
@@ -501,6 +502,9 @@ const char *muse_latest_reply_page_name(lv_obj_t *tile)
 void muse_latest_reply_set_active(lv_obj_t *tile)
 {
     s_active_tile = tile;
+#if WATCHER_PAGES
+    if (tile == s_history_tile) muse_chat_fetch_history();   /* populate from the VM, not only live */
+#endif
     muse_latest_reply_set_visible(tile == s_tile);
 #if WATCHER_PAGES
     if ((tile == s_history_tile || tile == s_notes_tile)

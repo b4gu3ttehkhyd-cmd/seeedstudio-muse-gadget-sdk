@@ -94,6 +94,11 @@ static void hist_reply_locked(uint32_t turn, const char *text)
     if (!text || !text[0]) return;
     hist_entry_t *slot = hist_slot_locked(turn);
     if (!slot) return;
+    /* The same reply arriving live and again from a history fetch (or
+     * stored again when a held row is finally played) shows once. */
+    size_t have = strlen(slot->reply), add = strlen(text);
+    if (have >= add && !strcmp(slot->reply + have - add, text)
+        && (have == add || (have >= add + 2 && slot->reply[have - add - 1] == '\n'))) return;
     if (slot->reply[0]) strlcat(slot->reply, "\n\n", sizeof(slot->reply));
     strlcat(slot->reply, text, sizeof(slot->reply));
     slot_cut(slot->reply);
@@ -112,6 +117,14 @@ void muse_history_add_user(uint32_t turn, const char *text)
             s_hist_revision++;
         }
     }
+    xSemaphoreGive(s_lock);
+}
+
+void muse_history_add_reply(uint32_t turn, const char *text)
+{
+    if (!s_lock || !text || !text[0]) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if ((int32_t)(turn - s_first_turn) >= 0) hist_reply_locked(turn, text);
     xSemaphoreGive(s_lock);
 }
 

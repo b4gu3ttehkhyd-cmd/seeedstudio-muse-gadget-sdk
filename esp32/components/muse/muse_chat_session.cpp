@@ -181,7 +181,7 @@ enum cmd_type_t : uint8_t {
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     CMD_UI_TEXT,
 #endif
-    CMD_TEXT_CANCEL, CMD_WAKE, CMD_INCOMING, CMD_OPTION,
+    CMD_TEXT_CANCEL, CMD_WAKE, CMD_INCOMING, CMD_OPTION, CMD_HISTORY,
 #if CONFIG_MUSE_PHOTO_NOTES
     CMD_PHOTO, CMD_PHOTO_ONLY,
 #endif
@@ -251,7 +251,7 @@ static int64_t s_auto_backoff_us = AUTO_RETRY_MIN_US;
 
 /* ---- Streams on the connection ---- */
 
-enum kind_t : uint8_t { K_NONE, K_SUB, K_DICT, K_CHAT, K_TTS, K_CALL, K_END_CALL, K_OPTION_STATE };
+enum kind_t : uint8_t { K_NONE, K_SUB, K_DICT, K_CHAT, K_TTS, K_CALL, K_END_CALL, K_OPTION_STATE, K_HISTORY };
 
 struct stream_t {
     int64_t id;
@@ -372,9 +372,14 @@ EXT_RAM_BSS_ATTR static pending_t s_pending;
 /* Main-chat rows already shown on the Charm, so a row repeated after a
  * reconnect (or a device reply's row arriving after its turn) never
  * plays twice. RAM only: live chat is fetched over Wi-Fi, not stored. */
-static char s_live_seen[16][80];
+static char s_live_seen[32][80];
+static uint32_t s_live_seen_turn[32];   /* the Chat-page turn a row landed in, 0 if none */
 static int s_live_seen_next;
 static uint32_t s_live_user_turn;  /* main-chat user row awaiting its reply, for the Chat page */
+static uint32_t s_live_history_turn;   /* turn held live rows already show under on the Chat page */
+static int64_t s_live_history_us;
+static bool s_history_want;        /* fetch GET /chat/history when idle+connected */
+static int64_t s_history_last_us;  /* last fetch opened (throttle) */
 static bool live_seen(const char *id)
 {
     for (auto &seen : s_live_seen) {
@@ -382,11 +387,25 @@ static bool live_seen(const char *id)
     }
     return false;
 }
-static void live_remember(const char *id)
+static uint32_t live_seen_turn(const char *id)
 {
-    if (!id || !id[0] || live_seen(id)) return;
+    for (int i = 0; i < 32; i++) {
+        if (id && !strcmp(s_live_seen[i], id)) return s_live_seen_turn[i];
+    }
+    return 0;
+}
+static void live_remember(const char *id, uint32_t turn = 0)
+{
+    if (!id || !id[0]) return;
+    for (int i = 0; i < 32; i++) {
+        if (!strcmp(s_live_seen[i], id)) {
+            if (turn) s_live_seen_turn[i] = turn;
+            return;
+        }
+    }
     strlcpy(s_live_seen[s_live_seen_next], id, sizeof(s_live_seen[0]));
-    s_live_seen_next = (s_live_seen_next + 1) % 16;
+    s_live_seen_turn[s_live_seen_next] = turn;
+    s_live_seen_next = (s_live_seen_next + 1) % 32;
 }
 #endif
 static muse_options_t *s_option_send, *s_option_save;
@@ -1144,6 +1163,9 @@ static bool resolve_vm(char *err, size_t err_cap)
 
 static bool open_subscription(void)
 {
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    s_history_want = true;   /* populate the Chat page from recent main chat, not only future rows */
+#endif
     s_last_seq = s_last_row_seq = 0;
     s_conn.sub_id = open_stream(K_SUB, "POST", "/chat/subscribe", "application/json", "application/x-ndjson", "{}",
                                 true);
@@ -1303,6 +1325,7 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
 
 /* Whether s_conn still answers; if not, it is dropped. Below poll_socket(). */
 static bool connection_answers(void);
+static bool call_busy(void);
 
 static bool ensure_connected(void)
 {
@@ -1337,6 +1360,26 @@ static bool ensure_connected(void)
     muse_hatch_report(MUSE_HATCH_UNREACHABLE, err);
     return false;
 }
+
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+/* Recent main chat for the Chat page: GET /chat/history (the same fetch
+ * muse_apps_chat.c makes, limit=1 there so a reply fits a Link frame;
+ * here the body streams over Noise and is buffered whole, capped by
+ * SUB_LINE_MAX). Opened when idle+connected: on subscribe (boot /
+ * reconnect) and when the CHAT page opens (CMD_HISTORY). */
+static void history_fetch_now(void)
+{
+    if (!s_history_want || !s_connected || s_turn.phase != P_IDLE || call_busy()) return;
+    for (auto &st : s_streams) if (st.kind == K_HISTORY) { s_history_want = false; return; }
+    int64_t t = now_us();
+    if (s_history_last_us && t - s_history_last_us < 15000000LL) return;   /* throttle; also breaks a fetch/reconnect loop */
+    s_history_want = false;
+    s_history_last_us = t;
+    if (!open_stream(K_HISTORY, "GET", "/chat/history?limit=8", nullptr, "application/json", nullptr, true)) {
+        ESP_LOGW(TAG, "chat history fetch could not open");
+    }
+}
+#endif
 
 /* ---- Resampling ---- */
 
@@ -2371,6 +2414,61 @@ static const char *reply_text(cJSON *payload, const char *id, char **owned)
     return *owned;
 }
 
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+/* GET /chat/history body: {"ok":true,"result":{"chat_events":[{role,
+ * display_text,event_name,message_id},...]}} oldest first. Pair each
+ * user row with the assistant rows after it into one Chat-page turn;
+ * rows already seen live (by id) are skipped, so a fetch never
+ * duplicates or replays a message. RAM only, like the live path. */
+static void parse_history(const char *body)
+{
+    cJSON *root = cJSON_Parse(body);
+    if (!root) { ESP_LOGW(TAG, "chat history: unparseable reply"); return; }
+    cJSON *events = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "result"), "chat_events");
+    if (!cJSON_IsArray(events)) events = cJSON_GetObjectItem(root, "chat_events");
+    if (!cJSON_IsArray(events)) {
+        ESP_LOGW(TAG, "chat history: no chat_events in reply");
+        cJSON_Delete(root);
+        return;
+    }
+    uint32_t turn = 0;
+    int added = 0;
+    cJSON *row;
+    cJSON_ArrayForEach(row, events) {
+        const char *role = cJSON_GetStringValue(cJSON_GetObjectItem(row, "role"));
+        const char *ev = cJSON_GetStringValue(cJSON_GetObjectItem(row, "event_name"));
+        bool user = (role && !strcmp(role, "user")) || (ev && !strcmp(ev, "message.user"));
+        bool asst = (role && !strcmp(role, "assistant")) || (ev && !strcmp(ev, "message.assistant"));
+        if (!user && !asst) continue;
+        if (cJSON_IsFalse(cJSON_GetObjectItem(row, "display_text_ready"))) continue;
+        const char *id = msg_id(row, nullptr);
+        char *owned = nullptr;
+        const char *text = reply_text(row, id, &owned);
+        if (!text || !text[0]) { free(owned); continue; }
+        if (id && live_seen(id)) {
+            uint32_t seen_turn = live_seen_turn(id);
+            if (user && seen_turn) turn = seen_turn;   /* its reply, if new, joins the same turn */
+            free(owned);
+            continue;
+        }
+        if (user) {
+            turn = muse_review_turn();
+            muse_history_add_user(turn, text);
+            s_live_user_turn = turn;   /* a live reply to it joins this turn */
+        } else {
+            if (!turn) turn = muse_review_turn();
+            muse_history_add_reply(turn, text);
+            if (s_live_user_turn == turn) s_live_user_turn = 0;
+        }
+        if (id) live_remember(id, turn);
+        added++;
+        free(owned);
+    }
+    ESP_LOGI(TAG, "chat history: %d recent main-chat row(s) on the Chat page", added);
+    cJSON_Delete(root);
+}
+#endif
+
 /* With no turn running: Muse's status, and the reply of a request still waiting on it. */
 static void pending_event(const char *event, cJSON *payload, cJSON *line)
 {
@@ -2445,7 +2543,20 @@ static void pending_event(const char *event, cJSON *payload, cJSON *line)
     free(owned);
     if (row && cJSON_AddItemToArray(s_pending.replies, row)) {
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
-        live_remember(id);
+        if (live) {
+            /* On the Chat page at once, even if the voice task is resting
+             * or busy and plays it later (or never): the page must not
+             * wait for playback. A burst within a minute is one turn. */
+            int64_t t = now_us();
+            if (!s_live_history_turn || t - s_live_history_us > 60000000LL) {
+                s_live_history_turn = s_live_user_turn ? s_live_user_turn : muse_review_turn();
+                if (!s_live_user_turn) muse_history_add_user(s_live_history_turn, "(main chat)");
+            }
+            s_live_history_us = t;
+            muse_history_add_reply(s_live_history_turn,
+                                   cJSON_GetStringValue(cJSON_GetObjectItem(row, "display_text")));
+        }
+        live_remember(id, live ? s_live_history_turn : 0);
 #endif
         if (live) ESP_LOGI(TAG, "a main-chat message has come: holding it for the Charm");
         else ESP_LOGI(TAG, "the reply to a request that outlived its turn has come: holding it for the voice task");
@@ -2535,8 +2646,11 @@ static void incoming_play(uint32_t gen)
     }
     memcpy(s_turn.user_ids, s_pending.ids, sizeof(s_turn.user_ids));
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
-    if (s_live_user_turn) { s_turn.review = s_live_user_turn; s_live_user_turn = 0; }
+    if (s_live_history_turn) { s_turn.review = s_live_history_turn; }
+    else if (s_live_user_turn) { s_turn.review = s_live_user_turn; }
     else muse_history_add_user(s_turn.review, "(main chat)");
+    s_live_history_turn = 0;
+    s_live_user_turn = 0;
 #endif
     s_turn.phase = P_WAIT_REPLY;
     s_turn.chat_posted = s_turn.acked = s_turn.incoming = true;
@@ -2598,8 +2712,9 @@ static void on_event(cJSON *line)
         const char *text = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "display_text"));
         if (!text || !text[0]) text = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "content"));
         if (text && text[0] && !(id && live_seen(id))) {
-            if (id) live_remember(id);
             s_live_user_turn = muse_review_turn();
+            s_live_history_turn = 0;   /* the reply starts a fresh grouping under this row */
+            if (id) live_remember(id, s_live_user_turn);
             muse_history_add_user(s_live_user_turn, text);
         }
         return;
@@ -3091,6 +3206,23 @@ static void stream_data(stream_t *s, ConstByteSpan data)
         s->len += take;
         break;
     }
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    case K_HISTORY: {
+        /* The whole history document, buffered: grow like a long
+         * subscription line, to SUB_LINE_MAX. */
+        while (s->len + data.size() > s->cap - 1 && s->cap < SUB_LINE_MAX) {
+            char *grown = static_cast<char *>(heap_caps_realloc(s->line, s->cap * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (!grown) break;
+            s->line = grown;
+            s->cap *= 2;
+        }
+        size_t take = data.size() < s->cap - 1 - s->len ? data.size() : s->cap - 1 - s->len;
+        if (take < data.size()) s->overflow = true;
+        memcpy(s->line + s->len, data.data(), take);
+        s->len += take;
+        break;
+    }
+#endif
     case K_TTS:
         if (s->msg == s_turn.tts_msg) {
             tts_data(data.data(), data.size());
@@ -3134,6 +3266,15 @@ static bool stream_end(stream_t *s, bool ok)
     case K_TTS:
         tts_end(s, ok);
         break;
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    case K_HISTORY:
+        s->line[s->len] = '\0';
+        if (ok && !s->overflow) parse_history(s->line);
+        else ESP_LOGW(TAG, "chat history fetch failed (ok=%d overflow=%d status=%d)", ok, s->overflow, s->status);
+        close_stream(s);
+        shrink_line(s);
+        break;
+#endif
     case K_OPTION_STATE: {
         s->line[s->len] = '\0';
         cJSON *response = cJSON_Parse(s->line);
@@ -3411,6 +3552,13 @@ static void handle(const cmd_t &cmd)
         break;
     case CMD_WAKE:   /* only ends hatch_task's resting wait */
         break;
+    case CMD_HISTORY:
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        s_history_want = true;
+        if (!s_connected && s_turn.phase == P_IDLE && !call_busy()) ensure_connected();
+        history_fetch_now();
+#endif
+        break;
 #if CONFIG_MUSE_PHOTO_NOTES
     case CMD_PHOTO:
         photo_attach(cmd.text, cmd.len, cmd.gen);
@@ -3590,6 +3738,9 @@ static void hatch_task(void *arg)
         if (s_turn.phase == P_IDLE && s_pending.replies) {
             s_incoming = true;   /* held rows not played yet (a press or a typed turn came first) */
         }
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        history_fetch_now();   /* after subscribe / CHAT open, once idle */
+#endif
 
         int64_t t = now_us();
         if (t - s_conn.last_rx_us > DEAD_US) {
@@ -3872,6 +4023,13 @@ extern "C" bool muse_chat_send_photo_jpeg(char *jpeg_base64, size_t len)
     return true;
 }
 #endif
+
+extern "C" void muse_chat_fetch_history(void)
+{
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    post(CMD_HISTORY, 0);
+#endif
+}
 
 extern "C" bool muse_hatch_incoming(void)
 {

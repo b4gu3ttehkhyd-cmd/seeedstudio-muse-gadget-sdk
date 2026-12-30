@@ -150,6 +150,14 @@ muse_chat_fail_t muse_chat_turn_failure(void);
 bool muse_hatch_incoming(void);
 
 /*
+ * Fetch recent main-chat messages (GET /chat/history) over the session
+ * and put them on the Chat page, so opening it after boot/reconnect
+ * shows the chat instead of waiting for the next live message.
+ * Watcher only; a no-op elsewhere. Safe from any task.
+ */
+void muse_chat_fetch_history(void);
+
+/*
  * The page of reply text holding what's being said after `played` frames of
  * reply speech (sized by muse_state_page), or before the speech its opening
  * page. False until there's reply text to page.
