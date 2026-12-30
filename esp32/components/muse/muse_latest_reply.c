@@ -17,14 +17,18 @@
 #include "muse_latest_reply.h"
 #include "muse_theme_lvgl.h"
 
+#include <stdio.h>
 #include <string.h>
 #include <stdatomic.h>
+#include <time.h>
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "muse_lang.h"
 #include "muse_review.h"
 #include "muse_chat.h"
+#include "muse_clock.h"
+#include "muse_schedule.h"
 #include "muse_text.h"
 #include "muse_state.h"
 #include "muse_ui.h"
@@ -52,7 +56,9 @@ static uint32_t s_epoch;   /* the account the copy shown is from (muse_review_sn
 static muse_latest_reply_font_t s_font_for;
 static int s_scroll_w = 320, s_scroll_h = 280;
 #if WATCHER_PAGES
-static lv_obj_t *s_history_tile, *s_notes_tile, *s_gallery_tile;
+static lv_obj_t *s_history_tile, *s_notes_tile, *s_gallery_tile, *s_class_tile;
+static lv_obj_t *s_class_now, *s_class_detail, *s_class_next;
+static int s_class_minute = -1;
 static lv_obj_t *s_history_scroll, *s_history_label, *s_notes_scroll, *s_notes_label;
 static lv_obj_t *s_gallery_image, *s_gallery_label;
 static lv_obj_t *s_record_btn, *s_record_label;
@@ -329,6 +335,134 @@ static void refresh_notes(void)
     lv_obj_scroll_to_y(s_notes_scroll, y, LV_ANIM_OFF);
 }
 
+
+/* NOW / NEXT class from the baked timetable (muse_schedule.h), Hong
+ * Kong school time whatever timezone the Charm is in. Between
+ * classes this is the glance: where am I, where do I go next. */
+static void fmt_time(char *buf, size_t cap, int minute)
+{
+    snprintf(buf, cap, "%d:%02d", minute / 60, minute % 60);
+}
+
+static void refresh_class(void)
+{
+    if (!s_class_now) return;
+    int64_t unix_ms;
+    int16_t off;
+    uint8_t flags;
+    muse_clock_get(&unix_ms, &off, &flags);
+    if (unix_ms == INT64_MIN) {
+        lv_label_set_text(s_class_now, "Clock not set");
+        lv_label_set_text(s_class_detail, "Connect once to sync time");
+        lv_label_set_text(s_class_next, "");
+        return;
+    }
+    time_t hk = (time_t)(unix_ms / 1000) + 8 * 3600;   /* Asia/Hong_Kong, no DST */
+    struct tm tm;
+    gmtime_r(&hk, &tm);
+    int dow = tm.tm_wday;   /* 0 Sun .. 6 Sat; table is Mon=1..Fri=5 */
+    int minute = tm.tm_hour * 60 + tm.tm_min;
+    s_class_minute = minute;
+    const muse_class_t *cur = NULL, *next = NULL;
+    for (size_t i = 0; i < sizeof(MUSE_CLASSES) / sizeof(MUSE_CLASSES[0]); i++) {
+        const muse_class_t *c = &MUSE_CLASSES[i];
+        if (c->dow != dow) continue;
+        if (minute >= c->start && minute < c->end) cur = c;
+        else if (c->start > minute && !next) next = c;
+    }
+    /* Next school day's first class, for evenings and weekends. */
+    const muse_class_t *next_day = NULL;
+    int next_day_dow = 0;
+    for (int add = 1; add <= 7 && !next_day; add++) {
+        int d = (dow + add) % 7;
+        if (d < 1 || d > 5) continue;
+        for (size_t i = 0; i < sizeof(MUSE_CLASSES) / sizeof(MUSE_CLASSES[0]); i++) {
+            if (MUSE_CLASSES[i].dow == d) { next_day = &MUSE_CLASSES[i]; next_day_dow = d; break; }
+        }
+    }
+    static const char *DAYS[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    char buf[160], t1[8], t2[8];
+    if (cur) {
+        lv_label_set_text(s_class_now, cur->name);
+        fmt_time(t1, sizeof(t1), cur->end);
+        snprintf(buf, sizeof(buf), "%s  ·  %d min left (to %s)", cur->room, cur->end - minute, t1);
+        lv_label_set_text(s_class_detail, buf);
+    } else if (dow >= 1 && dow <= 5 && next && minute >= 755 && minute < 810) {
+        lv_label_set_text(s_class_now, "Lunch");
+        snprintf(buf, sizeof(buf), "%d min left", 810 - minute);
+        lv_label_set_text(s_class_detail, buf);
+    } else if (dow >= 1 && dow <= 5 && next && minute >= 480) {
+        lv_label_set_text(s_class_now, "Break");
+        fmt_time(t1, sizeof(t1), next->start);
+        snprintf(buf, sizeof(buf), "next class at %s", t1);
+        lv_label_set_text(s_class_detail, buf);
+    } else if (dow >= 1 && dow <= 5 && next) {
+        lv_label_set_text(s_class_now, "Before school");
+        lv_label_set_text(s_class_detail, "");
+    } else if (dow >= 1 && dow <= 5) {
+        lv_label_set_text(s_class_now, "Done for today");
+        lv_label_set_text(s_class_detail, "");
+    } else {
+        lv_label_set_text(s_class_now, "No school");
+        lv_label_set_text(s_class_detail, "weekend");
+    }
+    if (next) {
+        fmt_time(t1, sizeof(t1), next->start);
+        fmt_time(t2, sizeof(t2), next->end);
+        snprintf(buf, sizeof(buf), "NEXT\n%s\n%s  ·  %s-%s (in %d min)",
+                 next->name, next->room, t1, t2, next->start - minute);
+    } else if (next_day) {
+        fmt_time(t1, sizeof(t1), next_day->start);
+        snprintf(buf, sizeof(buf), "NEXT\n%s\n%s  ·  %s %s", next_day->name, next_day->room,
+                 DAYS[next_day_dow], t1);
+    } else {
+        buf[0] = '\0';
+    }
+    lv_label_set_text(s_class_next, buf);
+}
+
+static lv_obj_t *make_class_page(lv_obj_t *tileview, int col, int height)
+{
+    lv_obj_t *tile = lv_tileview_add_tile(tileview, col, 0, LV_DIR_HOR);
+    muse_theme_set_style_bg_color(tile, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(tile, LV_OPA_COVER, 0);
+    lv_obj_set_scrollbar_mode(tile, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_t *heading = lv_label_create(tile);
+    lv_label_set_text(heading, muse_lang_menu("CLASS"));
+    lv_obj_set_style_text_font(heading, muse_lang_label_font(lv_label_get_text(heading), &lv_font_unscii_16), 0);
+    muse_theme_set_style_text_color(heading, lv_color_hex(0x8b84a8), 0);
+    lv_obj_align(heading, LV_ALIGN_TOP_MID, 0, height * 55 / 466);
+    lv_obj_t *now_lbl = lv_label_create(tile);
+    lv_label_set_text(now_lbl, "NOW");
+    lv_obj_set_style_text_font(now_lbl, &lv_font_montserrat_16, 0);
+    muse_theme_set_style_text_color(now_lbl, lv_color_hex(0xa77dff), 0);
+    lv_obj_align(now_lbl, LV_ALIGN_TOP_MID, 0, height * 92 / 466);
+    s_class_now = lv_label_create(tile);
+    lv_obj_set_width(s_class_now, s_scroll_w);
+    lv_label_set_long_mode(s_class_now, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(s_class_now, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_class_now, &lv_font_montserrat_28, 0);
+    muse_theme_set_style_text_color(s_class_now, lv_color_hex(0xffffff), 0);
+    lv_obj_align(s_class_now, LV_ALIGN_TOP_MID, 0, height * 118 / 466);
+    s_class_detail = lv_label_create(tile);
+    lv_obj_set_width(s_class_detail, s_scroll_w);
+    lv_label_set_long_mode(s_class_detail, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(s_class_detail, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_class_detail, &lv_font_montserrat_20, 0);
+    muse_theme_set_style_text_color(s_class_detail, lv_color_hex(0xd8d2ff), 0);
+    lv_obj_align(s_class_detail, LV_ALIGN_TOP_MID, 0, height * 196 / 466);
+    s_class_next = lv_label_create(tile);
+    lv_obj_set_width(s_class_next, s_scroll_w);
+    lv_label_set_long_mode(s_class_next, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(s_class_next, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_line_space(s_class_next, 6, 0);
+    lv_obj_set_style_text_font(s_class_next, &lv_font_montserrat_20, 0);
+    muse_theme_set_style_text_color(s_class_next, lv_color_hex(0x9fe8c1), 0);
+    lv_obj_align(s_class_next, LV_ALIGN_TOP_MID, 0, height * 258 / 466);
+    refresh_class();
+    return tile;
+}
+
 #if CONFIG_MUSE_WATCHER_CAMERA
 static void refresh_gallery(void)
 {
@@ -451,9 +585,9 @@ static lv_obj_t *make_gallery_page(lv_obj_t *tileview, int col, int height)
 int muse_latest_reply_left_pages(void)
 {
 #if WATCHER_PAGES && CONFIG_MUSE_WATCHER_CAMERA
-    return 4;   /* history, notes, gallery, latest reply */
+    return 5;   /* history, notes, gallery, latest reply, class */
 #elif WATCHER_PAGES
-    return 3;   /* history, notes, latest reply */
+    return 4;   /* history, notes, latest reply, class */
 #else
     return 1;
 #endif
@@ -464,7 +598,7 @@ bool muse_latest_reply_is_page(lv_obj_t *tile)
     if (!tile) return false;
     if (tile == s_tile) return true;
 #if WATCHER_PAGES
-    return tile == s_history_tile || tile == s_notes_tile || tile == s_gallery_tile;
+    return tile == s_history_tile || tile == s_notes_tile || tile == s_gallery_tile || tile == s_class_tile;
 #else
     return false;
 #endif
@@ -478,8 +612,10 @@ int muse_latest_reply_dot(lv_obj_t *tile)
 #if CONFIG_MUSE_WATCHER_CAMERA
     if (tile && tile == s_gallery_tile) return 2;
     if (tile && tile == s_tile) return 3;
+    if (tile && tile == s_class_tile) return 4;
 #else
     if (tile && tile == s_tile) return 2;
+    if (tile && tile == s_class_tile) return 3;
 #endif
     return -1;
 #else
@@ -494,6 +630,7 @@ const char *muse_latest_reply_page_name(lv_obj_t *tile)
     if (tile == s_history_tile) return "chat";
     if (tile == s_notes_tile) return "notes";
     if (tile == s_gallery_tile) return "gallery";
+    if (tile == s_class_tile) return "class";
 #endif
     if (tile == s_tile) return "latest_reply";
     return NULL;
@@ -504,6 +641,7 @@ void muse_latest_reply_set_active(lv_obj_t *tile)
     s_active_tile = tile;
 #if WATCHER_PAGES
     if (tile == s_history_tile) muse_chat_fetch_history();   /* populate from the VM, not only live */
+    if (tile == s_class_tile) refresh_class();
 #endif
     muse_latest_reply_set_visible(tile == s_tile);
 #if WATCHER_PAGES
@@ -570,6 +708,7 @@ bool muse_latest_reply_goto(const char *page)
     if (!strcmp(page, "chat") || !strcmp(page, "history")) tile = s_history_tile;
     else if (!strcmp(page, "notes")) tile = s_notes_tile;
     else if (!strcmp(page, "gallery")) tile = s_gallery_tile;
+    else if (!strcmp(page, "class")) tile = s_class_tile;
     else
 #endif
     if (!strcmp(page, "latest_reply") || !strcmp(page, "reply")) tile = s_tile;
@@ -661,6 +800,9 @@ void muse_latest_reply_build(lv_obj_t *tileview, muse_latest_reply_font_t font_f
     lv_obj_align(arrow, LV_ALIGN_CENTER, 76, 0);
     lv_obj_add_event_cb(s_new, new_reply_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_add_flag(s_new, LV_OBJ_FLAG_HIDDEN);
+#if WATCHER_PAGES
+    s_class_tile = make_class_page(tileview, col + 1, height);   /* one swipe right of the face */
+#endif
 }
 
 lv_obj_t *muse_latest_reply_tile(void) { return s_tile; }
@@ -730,6 +872,12 @@ void muse_latest_reply_tick(void)
     /* The Record button follows the voice task, not just its own taps:
      * Stop, call end, screen close, or a failed start all clear the
      * recording there, and the button returns to Record note. */
+    if (s_active_tile == s_class_tile) {
+        int64_t unix_ms; int16_t off; uint8_t flags;
+        muse_clock_get(&unix_ms, &off, &flags);
+        int minute = unix_ms == INT64_MIN ? -1 : (int)(((unix_ms / 1000 + 8 * 3600) / 60) % 1440);
+        if (minute != s_class_minute) refresh_class();
+    }
     if (s_recording_note && !muse_voice_notes_recording()) {
         s_recording_note = false;
         if (s_record_label) lv_label_set_text(s_record_label, "Record note");
