@@ -504,6 +504,7 @@ static bool s_tried;     /* it went to Muse */
 static bool s_rec_partial; /* streamed past the kept buffer: never resend the tail as a whole note */
 static atomic_bool s_notes_mode;  /* Notes record: stream chunks, quiet until Stop */
 void muse_voice_notes_record(bool on) { atomic_store(&s_notes_mode, on); }
+bool muse_voice_notes_recording(void) { return atomic_load(&s_notes_mode); }
 
 typedef struct {
     int16_t *pcm;
@@ -1116,7 +1117,10 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
          */
         /* A wake word note ends at its synthetic release (endpointing or
          * disable) in toggle builds too: no second press is coming. */
-        if (!released && got_event(NOTE_TOGGLE && !seeded ? MUSE_PTT_DOWN : MUSE_PTT_UP)) {
+        if (!released && (got_event(NOTE_TOGGLE && !seeded ? MUSE_PTT_DOWN : MUSE_PTT_UP)
+                          || got_event(MUSE_PTT_END_CALL))) {
+            /* Stop, or the call/screen-close ending it: either way the
+             * recording stops here and the whole note goes at once. */
             released = true;
             at_release = n;
             stop_at = n + TAIL_FRAMES < MAX_FRAMES ? n + TAIL_FRAMES : MAX_FRAMES;

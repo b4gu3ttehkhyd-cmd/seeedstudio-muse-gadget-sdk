@@ -61,6 +61,7 @@ bool muse_voice_ptt_enabled(void);   /* next press, not the current call */
 void muse_voice_send_photo(char *jpeg_base64);
 /* Notes-page record: stream chunks to Muse, quiet; transcribe only after Stop. */
 void muse_voice_notes_record(bool on);
+bool muse_voice_notes_recording(void);   /* Notes record active (UI button sync) */
 const char *muse_voice_call_label(void);   /* NULL outside a PTT call */
 const char *muse_voice_call_hint(void);    /* yellow button, NULL outside PTT */
 /* Bounded best effort before software poweroff; suppresses new calls until

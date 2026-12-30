@@ -727,6 +727,13 @@ void muse_latest_reply_tick(void)
     }
 #endif
 #if WATCHER_PAGES
+    /* The Record button follows the voice task, not just its own taps:
+     * Stop, call end, screen close, or a failed start all clear the
+     * recording there, and the button returns to Record note. */
+    if (s_recording_note && !muse_voice_notes_recording()) {
+        s_recording_note = false;
+        if (s_record_label) lv_label_set_text(s_record_label, "Record note");
+    }
     /* A turn or photo landing while its page is up shows without a swipe. */
     if (muse_history_revision() != s_pages_revision) {   /* sync even if active-tile tracking lagged a swipe */
         refresh_history();
