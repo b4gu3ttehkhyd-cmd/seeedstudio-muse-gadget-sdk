@@ -1265,8 +1265,15 @@ static bool update_wifi_nap(TickType_t now, bool paused)
         s_nap_now = false;
         muse_state_set_as_if_battery(false);
     }
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    /* Speed over battery (Jeffrey): Wi-Fi never naps on its own, so live
+     * chat stays reachable and wake is instant. The bench ">nap" still works. */
+    bool nap = paused && !muse_voice_notes_waiting() && s_nap_now;
+    (void)low_since;
+#else
     bool nap = paused && !muse_voice_notes_waiting()
                && (s_nap_now || (s_cpu_low && now - low_since >= pdMS_TO_TICKS(WIFI_NAP_MS)));
+#endif
     if (nap != napping) {
         napping = nap;
         ESP_LOGI(TAG, "Wi-Fi %s", nap ? "napping" : "waking");
