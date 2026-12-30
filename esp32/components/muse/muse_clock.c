@@ -117,8 +117,7 @@ void muse_clock_sync_wifi(void)
     if (s_sntp_started) {
         return;   /* SNTP keeps correcting; a reconnect needs no restart */
     }
-    esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(
-        2, ESP_SNTP_SERVER_LIST("pool.ntp.org", "time.google.com"));
+    esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
     config.sync_cb = sntp_synced;
     config.smooth_sync = false;
     esp_err_t err = esp_netif_sntp_init(&config);
