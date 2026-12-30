@@ -912,6 +912,16 @@ bool muse_hatch_incoming(void)
     return false;   /* replies come on the turn's own session */
 }
 
+bool muse_hatch_incoming_pending(void)
+{
+    return false;
+}
+
+bool muse_hatch_incoming_silent(void)
+{
+    return false;
+}
+
 void muse_chat_fetch_history(void)
 {
 }

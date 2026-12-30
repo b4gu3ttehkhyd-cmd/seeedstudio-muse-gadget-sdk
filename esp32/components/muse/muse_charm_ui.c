@@ -274,11 +274,9 @@ static tofu_frame_id_t select_tofu_frame(muse_mode_t mode, float now_s, float le
     }
 
     case MUSE_MODE_SPEAKING: {
-        /* Live audio-level lip-sync, with gentle fallback mouth motion for silent turns. */
+        /* Live audio-level lip-sync only: a silent turn (paced text, no
+         * sound) must not fake talking with fallback mouth motion. */
         float energy = level;
-        if (energy < 0.02f) {
-            energy = 0.25f + 0.25f * sinf(now_s * 9.5f);
-        }
         if (energy >= 0.55f) return TOFU_FRAME_TALK_3;
         if (energy >= 0.34f) return TOFU_FRAME_TALK_2;
         if (energy >= 0.14f) return TOFU_FRAME_TALK_1;

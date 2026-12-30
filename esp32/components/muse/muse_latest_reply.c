@@ -61,8 +61,9 @@ static lv_obj_t *s_class_now, *s_class_detail, *s_class_next;
 static int s_class_minute = -1;
 static lv_obj_t *s_history_scroll, *s_history_label, *s_notes_scroll, *s_notes_label;
 static lv_obj_t *s_gallery_image, *s_gallery_label;
-static lv_obj_t *s_record_btn, *s_record_label;
+static lv_obj_t *s_record_btn, *s_record_label, *s_pause_btn, *s_pause_label;
 static bool s_recording_note;
+static int s_notes_height = 466;
 static char *s_history_buf, *s_notes_buf;
 static uint32_t s_pages_revision;
 static bool s_pages_shown;         /* history/notes composed at least once */
@@ -210,6 +211,31 @@ static void new_reply_cb(lv_event_t *event)
 #define HISTORY_BUF_CAP (18 * 1024)
 #define NOTES_BUF_CAP (9 * 1024)
 
+/* While recording: Pause/Resume and Stop & send side by side. Idle:
+ * one centred Record note button, pause hidden. */
+static void notes_buttons_layout(void)
+{
+    int y = -s_notes_height * 18 / 466;
+    if (s_recording_note) {
+        if (s_pause_btn) {
+            lv_obj_remove_flag(s_pause_btn, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_size(s_pause_btn, 130, 46);
+            lv_obj_align(s_pause_btn, LV_ALIGN_BOTTOM_MID, -82, y);
+        }
+        if (s_record_btn) {
+            lv_obj_set_size(s_record_btn, 150, 46);
+            lv_obj_align(s_record_btn, LV_ALIGN_BOTTOM_MID, 68, y);
+        }
+    } else {
+        if (s_pause_btn) lv_obj_add_flag(s_pause_btn, LV_OBJ_FLAG_HIDDEN);
+        if (s_pause_label) lv_label_set_text(s_pause_label, "Pause");
+        if (s_record_btn) {
+            lv_obj_set_size(s_record_btn, 190, 46);
+            lv_obj_align(s_record_btn, LV_ALIGN_BOTTOM_MID, 0, y);
+        }
+    }
+}
+
 static void record_note_cb(lv_event_t *event)
 {
     (void)event;
@@ -217,9 +243,21 @@ static void record_note_cb(lv_event_t *event)
     /* Same voice-note path as holding the wheel: press starts room
      * recording, press again stops and sends; transcript lands in Notes. */
     if (s_recording_note) muse_voice_notes_record(true);   /* nothing sends until Stop; finish clears it */
+    else muse_voice_notes_pause(false);   /* Stop while paused sends the whole record */
     muse_input_touch_talk(s_recording_note);
     if (s_record_label) lv_label_set_text(s_record_label, s_recording_note ? "Stop & send" : "Record note");
+    notes_buttons_layout();
     muse_state_set_caption(s_recording_note ? "Recording note - tap Stop" : "Sending note");
+}
+
+static void pause_note_cb(lv_event_t *event)
+{
+    (void)event;
+    if (!s_recording_note) return;
+    bool paused = !muse_voice_notes_paused();
+    muse_voice_notes_pause(paused);
+    if (s_pause_label) lv_label_set_text(s_pause_label, paused ? "Resume" : "Pause");
+    muse_state_set_caption(paused ? "Paused - tap Resume" : "Recording note - tap Stop");
 }
 
 static lv_obj_t *make_text_page(lv_obj_t *tileview, int col, const char *title,
@@ -737,6 +775,15 @@ void muse_latest_reply_build(lv_obj_t *tileview, muse_latest_reply_font_t font_f
                                     &s_history_scroll, &s_history_label, height);
     s_notes_tile = make_text_page(tileview, col++, "NOTES",
                                   &s_notes_scroll, &s_notes_label, height);
+    s_notes_height = height;
+    s_pause_btn = lv_btn_create(s_notes_tile);
+    muse_theme_set_style_bg_color(s_pause_btn, lv_color_hex(0x4a4468), 0);
+    lv_obj_set_style_radius(s_pause_btn, 23, 0);
+    lv_obj_add_event_cb(s_pause_btn, pause_note_cb, LV_EVENT_CLICKED, NULL);
+    s_pause_label = lv_label_create(s_pause_btn);
+    lv_label_set_text(s_pause_label, "Pause");
+    lv_obj_center(s_pause_label);
+    lv_obj_add_flag(s_pause_btn, LV_OBJ_FLAG_HIDDEN);
     s_record_btn = lv_btn_create(s_notes_tile);
     lv_obj_set_size(s_record_btn, 190, 46);
     lv_obj_align(s_record_btn, LV_ALIGN_BOTTOM_MID, 0, -height * 18 / 466);
@@ -881,6 +928,11 @@ void muse_latest_reply_tick(void)
     if (s_recording_note && !muse_voice_notes_recording()) {
         s_recording_note = false;
         if (s_record_label) lv_label_set_text(s_record_label, "Record note");
+        notes_buttons_layout();   /* pause hidden/reset with the record button */
+    }
+    if (s_recording_note && s_pause_label) {
+        const char *want = muse_voice_notes_paused() ? "Resume" : "Pause";
+        if (strcmp(lv_label_get_text(s_pause_label), want)) lv_label_set_text(s_pause_label, want);
     }
     /* A turn or photo landing while its page is up shows without a swipe. */
     if (muse_history_revision() != s_pages_revision) {   /* sync even if active-tile tracking lagged a swipe */

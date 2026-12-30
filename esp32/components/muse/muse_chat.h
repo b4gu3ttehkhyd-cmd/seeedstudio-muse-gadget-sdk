@@ -149,6 +149,16 @@ muse_chat_fail_t muse_chat_turn_failure(void);
  */
 bool muse_hatch_incoming(void);
 
+/* A held late/live reply is waiting, without taking it: the voice task
+ * must not rest (codecs/Wi-Fi down, screen asleep) past it, or a PTT
+ * check-back that arrives after the turn ends would never be spoken. */
+bool muse_hatch_incoming_pending(void);
+
+/* Every held row is main-chat text typed elsewhere: display it silently
+ * with a calm face, no talking animation. A held reply to a request this
+ * Charm started (PTT/photo check-back) is not silent and is spoken. */
+bool muse_hatch_incoming_silent(void);
+
 /*
  * Fetch recent main-chat messages (GET /chat/history) over the session
  * and put them on the Chat page, so opening it after boot/reconnect

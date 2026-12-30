@@ -340,6 +340,7 @@ struct turn_t {
     int down_rate;
     bool detached;           /* the reply is slow: a notice is said, the turn ends, the reply starts another */
     bool incoming;           /* plays a reply to a request that outlived its turn */
+    bool silent_display;     /* main-chat text typed elsewhere: show it calmly, no talking face */
     bool record;             /* Notes record: quiet, marked transcript, no spoken reply */
     bool record_posted;      /* the marked "This is a record: ..." message has gone */
     int64_t record_poll_us;  /* last /chat/history poll for its transcript */
@@ -399,6 +400,44 @@ static bool record_parent(const char *id)
     return false;
 }
 static int64_t s_history_last_us;  /* last fetch opened (throttle) */
+/* Live/pending assistant rows that arrived before their text was ready
+ * (display_text_ready false, or no text yet): dropping them lost PTT
+ * check-backs for good, because the later history backfill only shows
+ * a row, never speaks it. Remember the row and poll /chat/history for
+ * its text, then hold it for playback like a live row. RAM only. */
+static struct { char id[80]; char parent[80]; int64_t at_us; } s_live_retry[4];
+static int s_live_retry_next;
+static bool live_retry_wanted(const char *id)
+{
+    for (auto &r : s_live_retry) if (id && r.id[0] && !strcmp(r.id, id)) return true;
+    return false;
+}
+static bool live_retry_any(void)
+{
+    for (auto &r : s_live_retry) if (r.id[0]) return true;
+    return false;
+}
+static void live_retry_remember(const char *id, const char *parent)
+{
+    if (!id || !id[0] || live_retry_wanted(id)) return;
+    auto &r = s_live_retry[s_live_retry_next];
+    s_live_retry_next = (s_live_retry_next + 1) % 4;
+    strlcpy(r.id, id, sizeof(r.id));
+    strlcpy(r.parent, parent ? parent : "", sizeof(r.parent));
+    r.at_us = esp_timer_get_time();
+    ESP_LOGI(TAG, "main-chat row not ready yet: will poll history for its text");
+}
+static bool live_retry_take(const char *id, char *parent, size_t cap)
+{
+    for (auto &r : s_live_retry) {
+        if (id && r.id[0] && !strcmp(r.id, id)) {
+            strlcpy(parent, r.parent, cap);
+            r.id[0] = r.parent[0] = '\0';
+            return true;
+        }
+    }
+    return false;
+}
 static bool live_seen(const char *id)
 {
     for (auto &seen : s_live_seen) {
@@ -431,6 +470,7 @@ static muse_options_t *s_option_send, *s_option_save;
 static bool s_option_sending;
 static int64_t s_option_state_us;
 static std::atomic<bool> s_incoming{false};   /* a reply is held: muse_hatch_incoming() */
+static std::atomic<bool> s_incoming_silent{false};   /* every held row is silent main-chat text */
 static std::atomic<bool> s_incoming_used{false};   /* a voice task plays them (the Voice PE's doesn't) */
 
 /* Turn milestones, logged together when the turn ends. */
@@ -1392,10 +1432,12 @@ static void history_fetch_now(void)
      * subscription echo of an audio turn may carry no text (or never
      * come), while the history row names the acked user message. */
     bool record_poll = s_turn.record && !s_turn.record_posted && s_turn.phase == P_WAIT_REPLY;
+    bool retry_poll = live_retry_any();   /* a follow-up row awaiting its text */
+    if (retry_poll) s_history_want = true;
     if (!s_history_want || !s_connected || (s_turn.phase != P_IDLE && !record_poll) || call_busy()) return;
     for (auto &st : s_streams) if (st.kind == K_HISTORY) { s_history_want = false; return; }
     int64_t t = now_us();
-    int64_t throttle = record_poll ? 5000000LL : 15000000LL;
+    int64_t throttle = (record_poll || retry_poll) ? 5000000LL : 15000000LL;
     if (s_history_last_us && t - s_history_last_us < throttle) return;   /* throttle; also breaks a fetch/reconnect loop */
     s_history_want = false;
     s_history_last_us = t;
@@ -2401,6 +2443,7 @@ static void pending_clear(void)
     cJSON_Delete(s_pending.replies);
     s_pending.replies = nullptr;
     s_incoming = false;
+    s_incoming_silent = false;
 }
 
 /* A row of the request already held (sent again, updated). */
@@ -2571,6 +2614,8 @@ static bool record_id_match(const char *id)
     return false;
 }
 
+static void pending_event(const char *event, cJSON *payload, cJSON *line);
+
 /* GET /chat/history body: {"ok":true,"result":{"chat_events":[{role,
  * display_text,event_name,message_id},...]}} oldest first. Pair each
  * user row with the assistant rows after it into one Chat-page turn;
@@ -2609,6 +2654,11 @@ static void parse_history(const char *body)
     }
     uint32_t turn = 0;
     int added = 0;
+    cJSON *retry_rows = cJSON_CreateArray();   /* follow-ups recovered for playback, below */
+    /* Expire retries older than the pending window: never speak stale rows. */
+    for (auto &r : s_live_retry) {
+        if (r.id[0] && now_us() - r.at_us > PENDING_US) r.id[0] = r.parent[0] = '\0';
+    }
     cJSON *row;
     cJSON_ArrayForEach(row, events) {
         const char *role = cJSON_GetStringValue(cJSON_GetObjectItem(row, "role"));
@@ -2621,6 +2671,23 @@ static void parse_history(const char *body)
         char *owned = nullptr;
         const char *text = reply_text(row, id, &owned);
         if (!text || !text[0]) { free(owned); continue; }
+        if (asst && id && live_retry_wanted(id) && !live_seen(id)) {
+            /* A follow-up that arrived before its text was ready: hold it
+             * for playback (pending_event shows it on the Chat page too),
+             * instead of backfill-only, which would never speak it. */
+            char parent[80];
+            live_retry_take(id, parent, sizeof(parent));
+            cJSON *held = cJSON_CreateObject();
+            if (held && cJSON_AddStringToObject(held, "message_id", id) &&
+                cJSON_AddStringToObject(held, "reply_to_message_id", parent) &&
+                cJSON_AddStringToObject(held, "display_text", text)) {
+                cJSON_AddItemToArray(retry_rows, held);
+            } else {
+                cJSON_Delete(held);
+            }
+            free(owned);
+            continue;
+        }
         if (id && live_seen(id)) {
             uint32_t seen_turn = live_seen_turn(id);
             if (user && seen_turn) turn = seen_turn;   /* its reply, if new, joins the same turn */
@@ -2642,6 +2709,13 @@ static void parse_history(const char *body)
     }
     ESP_LOGI(TAG, "chat history: %d recent main-chat row(s) on the Chat page", added);
     cJSON_Delete(root);
+    cJSON *held;
+    cJSON_ArrayForEach(held, retry_rows) {
+        ESP_LOGI(TAG, "main-chat follow-up recovered from history: holding it for the Charm");
+        pending_event("message.assistant", held, nullptr);
+    }
+    cJSON_Delete(retry_rows);
+    if (live_retry_any()) s_history_want = true;   /* keep polling for the rest */
 }
 #endif
 
@@ -2695,14 +2769,24 @@ static void pending_event(const char *event, cJSON *payload, cJSON *line)
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
         live_seen(id) ||
 #endif
-        cJSON_GetArraySize(s_pending.replies) >= MAX_MSGS ||
-        cJSON_IsFalse(cJSON_GetObjectItem(payload, "display_text_ready"))) {
+        cJSON_GetArraySize(s_pending.replies) >= MAX_MSGS) {
         return;
     }
-    char *owned;
-    const char *text = reply_text(payload, id, &owned);
+    char *owned = nullptr;
+    const char *text = cJSON_IsFalse(cJSON_GetObjectItem(payload, "display_text_ready"))
+                           ? nullptr
+                           : reply_text(payload, id, &owned);
     if (!text || !text[0]) {
         free(owned);
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        /* Not ready yet is not never: a PTT check-back row can land
+         * before its text does. Poll history for it (parse_history
+         * holds it for playback once the text is there) instead of
+         * dropping the follow-up for good. Record replies already
+         * returned above, so they are never retried or spoken. */
+        live_retry_remember(id, parent);
+        s_history_want = true;
+#endif
         return;
     }
     if (!s_pending.replies) {
@@ -2716,8 +2800,13 @@ static void pending_event(const char *event, cJSON *payload, cJSON *line)
         kept[n] = '\0';
     }
     cJSON *row = cJSON_CreateObject();
+    /* A reply to a request this Charm started (PTT/photo check-back) is
+     * spoken. Main-chat text typed elsewhere is only displayed: no sound
+     * and no talking animation, just the words with a calm face. */
+    bool silent_row = live && !ours;
     if (!kept || !row || !cJSON_AddStringToObject(row, "message_id", id) ||
         !cJSON_AddStringToObject(row, "reply_to_message_id", parent) ||
+        !cJSON_AddBoolToObject(row, "silent_display", silent_row) ||
         !cJSON_AddStringToObject(row, "display_text", kept)) {
         cJSON_Delete(row);
         row = nullptr;
@@ -2743,7 +2832,16 @@ static void pending_event(const char *event, cJSON *payload, cJSON *line)
 #endif
         if (live) ESP_LOGI(TAG, "a main-chat message has come: holding it for the Charm");
         else ESP_LOGI(TAG, "the reply to a request that outlived its turn has come: holding it for the voice task");
+        bool all_silent = true;
+        cJSON *held_row;
+        cJSON_ArrayForEach(held_row, s_pending.replies) {
+            if (!cJSON_IsTrue(cJSON_GetObjectItem(held_row, "silent_display"))) all_silent = false;
+        }
+        s_incoming_silent = all_silent;
         s_incoming = true;
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        muse_state_nudge();   /* wake a resting voice task: speak it now, not at the rest backstop */
+#endif
     } else {
         cJSON_Delete(row);
     }
@@ -2823,6 +2921,7 @@ static void incoming_play(uint32_t gen)
     cJSON *replies = s_pending.replies;
     s_pending.replies = nullptr;
     s_incoming = false;   /* all of them play here */
+    bool silent_display = s_incoming_silent.exchange(false);
     if (!turn_start(gen, false)) {
         cJSON_Delete(replies);   /* the reply stays in the app */
         return;
@@ -2836,6 +2935,7 @@ static void incoming_play(uint32_t gen)
     s_live_user_turn = 0;
 #endif
     s_turn.phase = P_WAIT_REPLY;
+    s_turn.silent_display = silent_display;
     s_turn.chat_posted = s_turn.acked = s_turn.incoming = true;
     s_turn.agent_busy = s_pending.busy;
     s_turn.chat_us = s_turn.last_event_us = now_us();
@@ -4297,6 +4397,16 @@ extern "C" void muse_chat_fetch_history(void)
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
     post(CMD_HISTORY, 0);
 #endif
+}
+
+extern "C" bool muse_hatch_incoming_pending(void)
+{
+    return s_incoming.load();
+}
+
+extern "C" bool muse_hatch_incoming_silent(void)
+{
+    return s_incoming.load() && s_incoming_silent.load();
 }
 
 extern "C" bool muse_hatch_incoming(void)
