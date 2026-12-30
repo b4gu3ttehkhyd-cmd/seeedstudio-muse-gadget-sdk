@@ -17,6 +17,7 @@
 #include "sdkconfig.h"
 #include "muse_board.h"
 #include "muse_input.h"
+#include "muse_latest_reply.h"
 #include "muse_settings.h"
 #include "muse_state.h"
 #include "muse_text.h"
@@ -462,6 +463,7 @@ static void flashlight_set(bool on)
     if (on) muse_state_poke();   /* stay awake while lit */
 }
 static void on_flash_clicked(lv_event_t *e) { (void)e; flashlight_set(!s_flash_on); }
+static void on_chat_clicked(lv_event_t *e) { (void)e; muse_latest_reply_goto("chat"); }
 
 void muse_charm_ui_build(const muse_charm_cfg_t *cfg)
 {
@@ -691,6 +693,24 @@ void muse_charm_ui_build(const muse_charm_cfg_t *cfg)
     lv_obj_set_style_text_color(flash_lbl, lv_color_hex(s_pal->text), 0);
     lv_label_set_text(flash_lbl, LV_SYMBOL_EYE_OPEN);
     lv_obj_center(flash_lbl);
+
+    /* CHAT: clearly visible entry to the live main-chat page (it used to be
+     * only the renamed History tile, four swipes left of the face). */
+    lv_obj_t *chat_btn = lv_obj_create(s_face);
+    lv_obj_remove_style_all(chat_btn);
+    lv_obj_remove_flag(chat_btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(chat_btn, 84, 44);
+    lv_obj_set_style_radius(chat_btn, 22, 0);
+    lv_obj_set_style_bg_color(chat_btn, lv_color_hex(0xa77dff), 0);
+    lv_obj_set_style_bg_opa(chat_btn, LV_OPA_COVER, 0);
+    lv_obj_set_ext_click_area(chat_btn, 12);
+    lv_obj_align(chat_btn, LV_ALIGN_CENTER, -108, 92);
+    lv_obj_add_event_cb(chat_btn, on_chat_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *chat_lbl = lv_label_create(chat_btn);
+    lv_obj_set_style_text_font(chat_lbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(chat_lbl, lv_color_white(), 0);
+    lv_label_set_text(chat_lbl, "CHAT");
+    lv_obj_center(chat_lbl);
 
     s_flash_overlay = lv_obj_create(s_face);
     lv_obj_remove_style_all(s_flash_overlay);
