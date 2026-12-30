@@ -111,7 +111,7 @@ static UINT jpeg_draw(JDEC *jd, void *bitmap, JRECT *rect)
         int dy = (rect->top + y) * 2;
         if (dy >= CAMERA_PREVIEW_SIZE) break;
         for (int x = 0; x < w; x++) {
-            int dx = (rect->left + x) * 2;
+            int dx = CAMERA_PREVIEW_SIZE - 2 - (rect->left + x) * 2;  /* mirrored: opposite of the Himax frame */
             if (dx >= CAMERA_PREVIEW_SIZE) break;
             size_t si = ((size_t)y * w + x) * 3;
             uint16_t px = (uint16_t)(((rgb[si] & 0xF8) << 8) | ((rgb[si + 1] & 0xFC) << 3) | (rgb[si + 2] >> 3));
@@ -379,13 +379,44 @@ static bool gallery_load_locked(void)
 
 /* Keeps a copy of a taken photo, on flash too when the store is up.
  * s_lock held (the source may be s_last). */
+/* Saved/sent JPEGs carry EXIF orientation 2 (mirror horizontal) so viewers
+ * show them the same way as the mirrored preview; pixels are untouched. */
+static const uint8_t EXIF_MIRROR[] = {
+    0xFF, 0xE1, 0x00, 0x22, 'E', 'x', 'i', 'f', 0, 0,
+    'I', 'I', 0x2A, 0, 8, 0, 0, 0, 1, 0,
+    0x12, 0x01, 3, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+    0, 0, 0, 0,
+};
+static bool jpeg_has_exif(const uint8_t *jpeg, size_t len)
+{
+    return len > 10 && jpeg[0] == 0xFF && jpeg[1] == 0xD8 && jpeg[2] == 0xFF && jpeg[3] == 0xE1
+           && !memcmp(jpeg + 6, "Exif", 4);
+}
+static uint8_t *jpeg_mirrored_copy(const uint8_t *jpeg, size_t len, size_t *out_len)
+{
+    if (len < 2 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 || jpeg_has_exif(jpeg, len)) {
+        *out_len = len;
+        uint8_t *copy = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (copy) memcpy(copy, jpeg, len);
+        return copy;
+    }
+    *out_len = len + sizeof(EXIF_MIRROR);
+    uint8_t *copy = heap_caps_malloc(*out_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!copy) return NULL;
+    memcpy(copy, jpeg, 2);
+    memcpy(copy + 2, EXIF_MIRROR, sizeof(EXIF_MIRROR));
+    memcpy(copy + 2 + sizeof(EXIF_MIRROR), jpeg + 2, len - 2);
+    return copy;
+}
+
 static void gallery_add_locked(const uint8_t *jpeg, size_t len)
 {
     if (!jpeg || !len || len > GALLERY_JPEG_MAX) return;
     gallery_load_locked();
-    uint8_t *copy = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    size_t copy_len = 0;
+    uint8_t *copy = jpeg_mirrored_copy(jpeg, len, &copy_len);
     if (!copy) return;
-    memcpy(copy, jpeg, len);
+    len = copy_len;
     uint32_t seq = s_gallery_next_seq++;
     if (!seq) seq = s_gallery_next_seq++;
     uint32_t evicted = s_gallery_count == WATCHER_GALLERY_MAX ? s_gallery_seq[s_gallery_head] : 0;
@@ -467,7 +498,7 @@ static UINT gallery_draw(JDEC *jd, void *bitmap, JRECT *rect)
         int dy = rect->top + y;
         if (dy >= s_gallery_rgb_h) break;
         for (int x = 0; x < w; x++) {
-            int dx = rect->left + x;
+            int dx = s_gallery_rgb_w - 1 - (rect->left + x);  /* mirrored, as preview */
             if (dx >= s_gallery_rgb_w) break;
             size_t si = ((size_t)y * w + x) * 3;
             s_gallery_rgb[(size_t)dy * s_gallery_rgb_w + dx] =
@@ -626,12 +657,18 @@ esp_err_t watcher_camera_prepare(void)
 /* `jpeg` as base64, for camera.capture's result. */
 static char *to_base64(const uint8_t *jpeg, size_t len)
 {
+    size_t mlen = 0;
+    uint8_t *mirrored = jpeg_mirrored_copy(jpeg, len, &mlen);
+    if (!mirrored) return NULL;
+    jpeg = mirrored;
+    len = mlen;
     size_t cap = (len + 2) / 3 * 4 + 1, out = 0;
     char *b64 = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (b64 && mbedtls_base64_encode((unsigned char *)b64, cap, &out, jpeg, len) != 0) {
         free(b64);
-        return NULL;
+        b64 = NULL;
     }
+    free(mirrored);
     return b64;
 }
 
