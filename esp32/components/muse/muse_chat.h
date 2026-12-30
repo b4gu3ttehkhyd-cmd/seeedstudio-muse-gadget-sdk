@@ -158,6 +158,14 @@ bool muse_hatch_incoming(void);
 void muse_chat_fetch_history(void);
 
 /*
+ * The next voice turn is a Notes record, not conversation: audio
+ * streams quietly until Stop, then the transcript is posted to chat
+ * marked "This is a record: <transcript>" and no reply is spoken.
+ * Call before muse_hatch_turn_begin(); consumed by that turn.
+ */
+void muse_chat_record_turn(bool record);
+
+/*
  * The page of reply text holding what's being said after `played` frames of
  * reply speech (sized by muse_state_page), or before the speech its opening
  * page. False until there's reply text to page.

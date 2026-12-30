@@ -251,7 +251,7 @@ static int64_t s_auto_backoff_us = AUTO_RETRY_MIN_US;
 
 /* ---- Streams on the connection ---- */
 
-enum kind_t : uint8_t { K_NONE, K_SUB, K_DICT, K_CHAT, K_TTS, K_CALL, K_END_CALL, K_OPTION_STATE, K_HISTORY };
+enum kind_t : uint8_t { K_NONE, K_SUB, K_DICT, K_CHAT, K_TTS, K_CALL, K_END_CALL, K_OPTION_STATE, K_HISTORY, K_RECORD };
 
 struct stream_t {
     int64_t id;
@@ -340,6 +340,9 @@ struct turn_t {
     int down_rate;
     bool detached;           /* the reply is slow: a notice is said, the turn ends, the reply starts another */
     bool incoming;           /* plays a reply to a request that outlived its turn */
+    bool record;             /* Notes record: quiet, marked transcript, no spoken reply */
+    bool record_posted;      /* the marked "This is a record: ..." message has gone */
+    char *record_text;       /* its transcript, from the message.user echo (PSRAM) */
 #if CONFIG_MUSE_PHOTO_NOTES
     char *photo;             /* base64 JPEG to send after the note's audio, freed once sent or dropped */
     size_t photo_len;
@@ -379,6 +382,21 @@ static uint32_t s_live_user_turn;  /* main-chat user row awaiting its reply, for
 static uint32_t s_live_history_turn;   /* turn held live rows already show under on the Chat page */
 static int64_t s_live_history_us;
 static bool s_history_want;        /* fetch GET /chat/history when idle+connected */
+static std::atomic<bool> s_next_record{false};   /* muse_chat_record_turn(), consumed at turn_begin */
+static char s_record_parents[8][80];   /* user rows of records: their replies never play */
+static int s_record_parents_next;
+static void record_parent_remember(const char *id)
+{
+    if (!id || !id[0]) return;
+    for (auto &p : s_record_parents) if (!strcmp(p, id)) return;
+    strlcpy(s_record_parents[s_record_parents_next], id, sizeof(s_record_parents[0]));
+    s_record_parents_next = (s_record_parents_next + 1) % 8;
+}
+static bool record_parent(const char *id)
+{
+    for (auto &p : s_record_parents) if (id && p[0] && !strcmp(p, id)) return true;
+    return false;
+}
 static int64_t s_history_last_us;  /* last fetch opened (throttle) */
 static bool live_seen(const char *id)
 {
@@ -1444,6 +1462,9 @@ static void turn_finish(void)
     free(s_turn.photo);   /* never sent: the note was cancelled, failed or replaced */
     s_turn.photo = nullptr;
 #endif
+    free(s_turn.record_text);
+    s_turn.record_text = nullptr;
+    s_turn.record = s_turn.record_posted = false;
 }
 
 static void turn_fail(const char *why)
@@ -1502,6 +1523,7 @@ static bool turn_start(uint32_t gen, bool text
     }
     uint8_t *chunk = s_turn.chunk, *mp3 = s_turn.mp3, *note = s_turn.note;
     char *texts = s_turn.texts;
+    free(s_turn.record_text);
     s_turn = turn_t{};
     s_turn.chunk = chunk;
     s_turn.mp3 = mp3;
@@ -1555,11 +1577,14 @@ static bool turn_start(uint32_t gen, bool text
 
 static void turn_begin(uint32_t gen)
 {
+    bool record = s_next_record.exchange(false);
     if (!turn_start(gen, false)) {
         return;
     }
+    s_turn.record = record;
+    if (record) ESP_LOGI(TAG, "Notes record turn: quiet until Stop, marked transcript, no spoken reply");
     if (VOICE_NOTE) {
-        char node[MUSE_NOTE_HEAD_MAX];
+        char node[MUSE_RECORD_HEAD_MAX];
         if (!muse_chat_node_field(node, sizeof(node), muse_chat_node_id())) {
             /* No node to name: nothing went out, so the turn fails and the connection (and a question waiting for
              * its answer) stays. */
@@ -1662,8 +1687,9 @@ static bool send_note_part(bool last)
  */
 static bool open_note(void)
 {
-    char head[MUSE_NOTE_HEAD_MAX];   /* names the node (muse_chat_priv.h) */
-    size_t head_len = muse_note_head(head, sizeof(head), muse_chat_node_id());
+    char head[MUSE_RECORD_HEAD_MAX];   /* names the node (muse_chat_priv.h) */
+    size_t head_len = s_turn.record ? muse_record_head(head, sizeof(head), muse_chat_node_id())
+                                    : muse_note_head(head, sizeof(head), muse_chat_node_id());
     if (!head_len) {
         return false;
     }
@@ -1820,7 +1846,7 @@ static bool record_note(void)
 #if CONFIG_MUSE_PHOTO_NOTES
                           had_photo ? "(voice note + photo)" :
 #endif
-                                         "(voice note)");
+                                         s_turn.record ? "(record)" : "(voice note)");
 #endif
     ESP_LOGI(TAG, "voice note: %.2fs, %u byte request", secs, (unsigned)s_turn.body_sent);
     mark(M_SENT);
@@ -1889,6 +1915,45 @@ static void send_chat(const char *text, const char *modality, bool spoken, cJSON
     s_turn.chat_us = s_turn.last_event_us = now_us();
     s_turn.phase = P_WAIT_REPLY;
 }
+
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+/* The marked record message: "This is a record: <transcript>" as its
+ * own chat message (the audio note's message field is dropped by the
+ * server beside the audio). Its ack names the user row, whose reply
+ * is then suppressed like the recording's own. */
+static void record_post_marked(const char *transcript)
+{
+    if (s_turn.record_posted) return;
+    s_turn.record_posted = true;
+    const char *node = muse_chat_node_id();
+    if (!node || !node[0]) { ESP_LOGW(TAG, "record: no node, marked message not sent"); return; }
+    size_t cap = strlen(transcript) + sizeof(MUSE_RECORD_PREFIX) + 2;
+    char *message = static_cast<char *>(psram_alloc(cap));
+    if (!message) return;
+    snprintf(message, cap, "%s %s", MUSE_RECORD_PREFIX, transcript);
+    cJSON *body = cJSON_CreateObject();
+    if (!body || !cJSON_AddStringToObject(body, "node_id", node)
+        || !cJSON_AddStringToObject(body, "message", message)
+        || !cJSON_AddStringToObject(body, "output_modality", "text")) {
+        cJSON_Delete(body); free(message); return;
+    }
+    free(message);
+    char *json = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    size_t len = json ? strlen(json) : 0;
+    bool whole = len <= CHAT_PART;
+    int64_t id = json ? open_stream(K_RECORD, "POST", "/chat/stream", "application/json", nullptr,
+                                    whole ? json : nullptr, whole) : 0;
+    bool ok = id != 0;
+    for (size_t off = 0; ok && !whole && off < len; off += CHAT_PART) {
+        size_t n = len - off < CHAT_PART ? len - off : CHAT_PART;
+        ok = send_body(id, reinterpret_cast<const uint8_t *>(json) + off, n, off + n == len);
+    }
+    cJSON_free(json);
+    ESP_LOGI(TAG, "record: marked transcript %s (%u bytes)", ok ? "posted" : "FAILED to post", (unsigned)len);
+    if (!ok) emit(MUSE_HATCH_EV_DONE, nullptr);   /* the recording itself still landed */
+}
+#endif
 
 static void post_chat(const char *text)
 {
@@ -2493,6 +2558,13 @@ static void pending_event(const char *event, cJSON *payload, cJSON *line)
     live = live || !ours;   /* also while a detached reply is pending */
 #endif
     bool status = !strcmp(event, "agent.status") || !strcmp(event, "task.status");
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    if (live && record_parent(parent)) {
+        const char *rid = msg_id(payload, line);
+        if (rid) live_remember(rid);
+        return;   /* a record's reply: never held, never spoken */
+    }
+#endif
     if (live && status) {
         return;   /* presence already shows main-chat status */
     }
@@ -2705,6 +2777,29 @@ static void on_event(cJSON *line)
         }
     }
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    if (s_turn.record && s_turn.phase == P_WAIT_REPLY && !strcmp(event, "message.user")) {
+        /* The recording's transcript echo: post it marked, save it to
+         * Notes (HEARD, no prefix on the Charm), remember the row so
+         * its conversational reply never plays. */
+        const char *id = msg_id(payload, line);
+        const char *text = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "display_text"));
+        if (!text || !text[0]) text = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "content"));
+        if (id) { record_parent_remember(id); live_remember(id, s_turn.review); }
+        if (text && text[0] && !s_turn.record_posted) {
+            ESP_LOGI(TAG, "record: transcript echo captured (%u chars)", (unsigned)strlen(text));
+            muse_history_add_user(s_turn.review, text);
+            muse_notes_add(text);   /* Notes page: transcript only, no chat prefix */
+            emit(MUSE_HATCH_EV_HEARD, text);
+            record_post_marked(text);
+        }
+        return;
+    }
+    if (s_turn.record && s_turn.phase == P_WAIT_REPLY
+        && (!strcmp(event, "message.assistant") || !strncmp(event, "delta.", 6))) {
+        const char *id = msg_id(payload, line);
+        if (id) live_remember(id, s_turn.review);
+        return;   /* a record gets no conversational reply on the Charm */
+    }
     if (!strcmp(event, "message.user") && s_turn.phase == P_IDLE) {
         /* A main-chat message typed elsewhere: show it on the Chat page
          * (RAM only, live over Wi-Fi; nothing stored). */
@@ -3094,6 +3189,20 @@ static void check_turn(void)
     if (s_turn.phase != P_WAIT_REPLY) {
         return;
     }
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    if (s_turn.record) {
+        /* Done when the marked message acks (K_RECORD emits DONE and
+         * the voice task ends the turn); if no transcript echo came,
+         * mark the recording generically rather than leave it
+         * unmarked, and never detach/timeout into a spoken reply. */
+        if (!s_turn.record_posted && s_turn.chat_posted && t - s_turn.chat_us > 25000000LL) {
+            ESP_LOGW(TAG, "record: no transcript echo in 25s, posting generic marker");
+            record_post_marked("(voice recording above)");
+        }
+        if (t - s_turn.chat_us > 60000000LL) turn_done(true);
+        return;
+    }
+#endif
     bool text = s_turn.text;
     bool complete = s_turn.nmsgs > 0;
     for (int i = 0; i < s_turn.nmsgs; i++) {
@@ -3199,6 +3308,7 @@ static void stream_data(stream_t *s, ConstByteSpan data)
         feed_lines(s, data.data(), data.size(), on_dictation_line);
         break;
     case K_CHAT:
+    case K_RECORD:
     case K_OPTION_STATE: {
         size_t take = data.size() < s->cap - 1 - s->len ? data.size() : s->cap - 1 - s->len;
         if (take < data.size()) s->overflow = true;
@@ -3266,6 +3376,26 @@ static bool stream_end(stream_t *s, bool ok)
     case K_TTS:
         tts_end(s, ok);
         break;
+    case K_RECORD: {
+        s->line[s->len] = '\0';
+        cJSON *root = ok && !s->overflow ? cJSON_Parse(s->line) : nullptr;
+        const char *keys[] = { "message_id", "user_message_id", "id" };
+        for (const char *k : keys) {
+            const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(root, k));
+            if (id && id[0]) {
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+                record_parent_remember(id);
+                live_remember(id, s_turn.review);
+#endif
+                ESP_LOGI(TAG, "record: marked message acked as %s", id);
+                break;
+            }
+        }
+        cJSON_Delete(root);
+        close_stream(s);
+        if (s_turn.record) emit(MUSE_HATCH_EV_DONE, nullptr);
+        break;
+    }
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
     case K_HISTORY:
         s->line[s->len] = '\0';
@@ -4023,6 +4153,11 @@ extern "C" bool muse_chat_send_photo_jpeg(char *jpeg_base64, size_t len)
     return true;
 }
 #endif
+
+extern "C" void muse_chat_record_turn(bool record)
+{
+    s_next_record = record;
+}
 
 extern "C" void muse_chat_fetch_history(void)
 {

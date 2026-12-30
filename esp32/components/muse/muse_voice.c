@@ -511,6 +511,7 @@ typedef struct {
     int64_t at_us;   /* when it was recorded */
     int tries;
     unsigned owner;  /* s_notes_owner when its recording began */
+    bool record;     /* a Notes record: marked, quiet, no spoken reply */
 } held_note_t;
 
 static int s_held_count;
@@ -901,9 +902,11 @@ static void feed_live(void)
 }
 
 /* Streams the note being recorded from its start, then the rest as it comes. */
+static bool record_wait(bool *delivered);
 static void go_live(void)
 {
     if (hands_free_off()) return;
+    muse_chat_record_turn(atomic_load(&s_notes_mode));
     muse_hatch_turn_begin();
     s_live = s_tried = true;
     s_sent = 0;
@@ -1694,6 +1697,7 @@ static void hold_rec(bool tried)
         .at_us = esp_timer_get_time(),
         .tries = tried,
         .owner = s_rec_owner,
+        .record = atomic_load(&s_notes_mode),
     };
     s_rec = NULL;
     if (tried) {
@@ -1796,6 +1800,8 @@ static bool send_held(bool asleep)
     ESP_LOGI(TAG, "sending a saved note%s: %.1fs, from %llds ago, try %d", asleep ? " (asleep)" : "",
              (double)h->frames / MUSE_AUDIO_RATE, (long long)((esp_timer_get_time() - h->at_us) / 1000000),
              h->tries + 1);
+    atomic_store(&s_notes_mode, h->record);
+    muse_chat_record_turn(h->record);
     muse_hatch_turn_begin();
     size_t sent = 0;
     feed_t fed = feed_rest(h->pcm, h->frames, &sent, true, false, h->owner);
@@ -1830,7 +1836,9 @@ static bool send_held(bool asleep)
         return false;
     }
     bool delivered;
-    return hatch_reply(&delivered, "Saved note sent");
+    bool interrupted = h->record ? record_wait(&delivered) : hatch_reply(&delivered, "Saved note sent");
+    atomic_store(&s_notes_mode, false);
+    return interrupted;
 }
 #else
 /*
@@ -1853,6 +1861,8 @@ static bool send_held(bool quiet)
         muse_state_set_mode(MUSE_MODE_THINKING);
         muse_state_set_caption("Sending saved note");
     }
+    atomic_store(&s_notes_mode, h->record);
+    muse_chat_record_turn(h->record);
     muse_hatch_turn_begin();
     size_t sent = 0;
     feed_t fed = feed_rest(h->pcm, h->frames, &sent, true, false, h->owner);
@@ -1860,7 +1870,7 @@ static bool send_held(bool quiet)
     if (fed == FED && quiet) {
         delivered = wait_landed() != MUSE_HATCH_EV_NONE;
     } else if (fed == FED) {
-        interrupted = hatch_reply(&delivered, "Sending voice note");
+        interrupted = h->record ? record_wait(&delivered) : hatch_reply(&delivered, "Sending voice note");
     }
     if (fed != FED || quiet) {
         muse_hatch_turn_cancel();   /* asleep, the reply is left for the app */
@@ -1942,6 +1952,48 @@ static bool held_due(void)
  * or if it can't go now it's saved to send later. Returns true if a press
  * interrupted the reply.
  */
+/* A Notes record after Stop: wait quietly for the marked transcript
+ * to land. No reply is played, captioned as conversation, or waited
+ * on; the transcript (HEARD) goes to Notes without the chat prefix. */
+static bool record_wait(bool *delivered)
+{
+    *delivered = false;
+    muse_state_set_mode(MUSE_MODE_THINKING);
+    muse_state_set_caption("Saving record...");
+    char text[96];
+    int64_t give_up = esp_timer_get_time() + 70000000LL;
+    while (esp_timer_get_time() < give_up) {
+        muse_state_poke();
+        muse_hatch_ev_t ev;
+        while ((ev = muse_hatch_turn_event(text, sizeof(text))) != MUSE_HATCH_EV_NONE) {
+            if (ev == MUSE_HATCH_EV_HEARD) {
+                /* transcript already saved to Notes by the session */
+            } else if (ev == MUSE_HATCH_EV_SENT) {
+                *delivered = true;
+            } else if (ev == MUSE_HATCH_EV_DONE) {
+                *delivered = true;
+                muse_hatch_turn_cancel();
+                go_idle("Record saved");
+                return false;
+            } else if (ev == MUSE_HATCH_EV_ERROR) {
+                ESP_LOGW(TAG, "record: %s", text);
+                go_idle(text);
+                return false;
+            }
+            /* REPLY events are ignored: a record is not conversation. */
+        }
+        if (got_event(MUSE_PTT_DOWN)) {
+            muse_hatch_turn_cancel();
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    muse_hatch_turn_cancel();
+    go_idle("Record sent");
+    *delivered = true;
+    return false;
+}
+
 static bool finish_note_inner(void)
 {
     bool delivered;
@@ -1971,7 +2023,8 @@ static bool finish_note_inner(void)
             }
         }
         if (fed) {
-            interrupted = hatch_reply(&delivered, "Sending voice note");
+            interrupted = atomic_load(&s_notes_mode) ? record_wait(&delivered)
+                                                     : hatch_reply(&delivered, "Sending voice note");
         }
         if (delivered || interrupted || hands_free_off()) {
             drop_rec();   /* a hands-free note whose listening was turned off is never kept */
@@ -1993,7 +2046,8 @@ static bool finish_note_inner(void)
 #endif
     muse_hatch_turn_end();   /* before the chirp, which takes ~90 ms */
     muse_audio_chirp(0);
-    return hatch_reply(&delivered, "Sending voice note");
+    return atomic_load(&s_notes_mode) ? record_wait(&delivered)
+                                      : hatch_reply(&delivered, "Sending voice note");
 }
 
 static bool finish_note(void)

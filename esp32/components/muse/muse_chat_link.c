@@ -916,6 +916,11 @@ void muse_chat_fetch_history(void)
 {
 }
 
+void muse_chat_record_turn(bool record)
+{
+    (void)record;
+}
+
 muse_hatch_ev_t muse_hatch_turn_event(char *text, size_t cap)
 {
     pump();

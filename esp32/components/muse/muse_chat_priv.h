@@ -120,8 +120,16 @@ static inline size_t muse_chat_node_field(char *out, size_t cap, const char *nod
 
 /* A voice note is a POST /chat/stream body: the head (muse_note_head:
  * {"node_id":..., then NOTE_FIELDS), a base64 WAV, NOTE_TAIL. */
+/* The marker a Notes record carries in chat (Jeffrey, 2026-12-30:
+ * exactly this wording, in chat only, never shown on the Charm).
+ * The server drops a voice note's "message" field beside its audio
+ * (device-verified 2026-12-30: the transcript arrived unmarked), so
+ * the session posts "MUSE_RECORD_PREFIX <transcript>" as its own
+ * marked message once the transcript echo arrives; the record head
+ * below also names it, in case the agent sees the field. */
+#define MUSE_RECORD_PREFIX "This is a record:"
 #define MUSE_NOTE_FIELDS \
-    "\"message\":\"This is a record:\",\"output_modality\":\"text\",\"device\":\"" MUSE_CHAT_SPOKEN_DEVICE "\"," \
+    "\"message\":\"\",\"output_modality\":\"text\",\"device\":\"" MUSE_CHAT_SPOKEN_DEVICE "\"," \
     "\"items\":[{\"type\":\"file\"," \
     "\"mime_type\":\"audio/wav\",\"filename\":\"voice_note.wav\",\"data_base64\":\""
 #define MUSE_HATCH_NOTE_TAIL "\"}]}"
@@ -138,6 +146,22 @@ static inline size_t muse_note_head(char *out, size_t cap, const char *node)
     n += 1;
     memcpy(out + n, MUSE_NOTE_FIELDS, sizeof(MUSE_NOTE_FIELDS));
     return n + sizeof(MUSE_NOTE_FIELDS) - 1;
+}
+/* A Notes record's head: same audio item, message naming the record. */
+#define MUSE_RECORD_FIELDS \
+    "\"message\":\"" MUSE_RECORD_PREFIX " do not reply to this recording, just save it\",\"output_modality\":\"text\",\"device\":\"" MUSE_CHAT_SPOKEN_DEVICE "\"," \
+    "\"items\":[{\"type\":\"file\"," \
+    "\"mime_type\":\"audio/wav\",\"filename\":\"voice_note.wav\",\"data_base64\":\""
+#define MUSE_RECORD_HEAD_MAX (1 + 16 + MUSE_CHAT_NODE_MAX + sizeof(MUSE_RECORD_FIELDS))
+static inline size_t muse_record_head(char *out, size_t cap, const char *node)
+{
+    if (cap < MUSE_RECORD_HEAD_MAX) return 0;
+    out[0] = '{';
+    size_t n = muse_chat_node_field(out + 1, cap - 1, node);
+    if (!n) return 0;
+    n += 1;
+    memcpy(out + n, MUSE_RECORD_FIELDS, sizeof(MUSE_RECORD_FIELDS));
+    return n + sizeof(MUSE_RECORD_FIELDS) - 1;
 }
 #define MUSE_HATCH_WAV_HEADER 44
 
