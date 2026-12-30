@@ -363,7 +363,7 @@ static int battery_mv(void)
     if (!s_filtered_mv) {
         s_filtered_mv = now_mv;
     } else {
-        int step = (now_mv - s_filtered_mv) / 8;   /* EMA alpha 1/8 (~16 s) */
+        int step = (now_mv - s_filtered_mv) / 16;   /* EMA alpha 1/16 (~32 s) */
         if (step == 0 && now_mv != s_filtered_mv) step = now_mv > s_filtered_mv ? 1 : -1;
         s_filtered_mv += step;
     }
@@ -1141,7 +1141,36 @@ static esp_err_t read_power(muse_power_t *out)
     ESP_RETURN_ON_FALSE(v > 0, ESP_FAIL, TAG, "adc read");
     out->battery_mv = v;
     int pct = (-v * v + 9016 * v - 19189000) / 10000;
-    out->battery_pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
+    pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
+    /* Displayed % hysteresis: load sag/recovery must not bounce it
+     * 80 -> 81 -> 80. Off charge it only ever goes down, one point at a
+     * time after the lower reading holds; it only goes up while actually
+     * charging, likewise sustained. A big sustained gap (long sleep or
+     * charge) may step faster, still never in the wrong direction. */
+    static int s_shown_pct = -1, s_candidate_dir, s_candidate_count;
+    if (s_shown_pct < 0) {
+        s_shown_pct = pct;
+    } else {
+        int dir = pct > s_shown_pct ? 1 : pct < s_shown_pct ? -1 : 0;
+        if (dir > 0 && !out->charging) dir = 0;   /* monotonic discharge */
+        if (!dir) {
+            s_candidate_dir = 0;
+            s_candidate_count = 0;
+        } else {
+            if (dir == s_candidate_dir) s_candidate_count++;
+            else { s_candidate_dir = dir; s_candidate_count = 1; }
+            int need = dir > 0 ? 3 : 5;
+            if (s_candidate_count >= need) {
+                int gap = pct > s_shown_pct ? pct - s_shown_pct : s_shown_pct - pct;
+                int step = gap >= 4 ? 2 : 1;
+                s_shown_pct += dir * step;
+                if ((dir > 0 && s_shown_pct > pct) || (dir < 0 && s_shown_pct < pct))
+                    s_shown_pct = pct;
+                s_candidate_count = 0;
+            }
+        }
+    }
+    out->battery_pct = s_shown_pct;
     return ESP_OK;
 }
 

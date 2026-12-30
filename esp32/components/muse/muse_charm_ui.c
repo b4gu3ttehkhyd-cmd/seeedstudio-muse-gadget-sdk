@@ -119,6 +119,8 @@ static lv_obj_t *s_top_pill;
 static lv_obj_t *s_wifi_dot;
 static lv_obj_t *s_status_lbl;
 static lv_obj_t *s_batt_lbl;
+static lv_obj_t *s_ping_lbl;
+static char s_last_ping[40];
 static lv_obj_t *s_call_btn, *s_call_lbl;
 static lv_obj_t *s_flash_btn, *s_flash_overlay;
 static bool s_flash_on;
@@ -399,6 +401,10 @@ void muse_charm_ui_apply_theme(bool dark)
     lv_obj_set_style_border_color(s_top_pill, lv_color_hex(s_pal->pill_border), 0);
     lv_obj_set_style_text_color(s_status_lbl, lv_color_hex(s_pal->text), 0);
     lv_obj_set_style_text_color(s_batt_lbl, lv_color_hex(s_pal->text_dim), 0);
+    if (s_ping_lbl) {
+        lv_obj_set_style_bg_color(s_ping_lbl, lv_color_hex(s_pal->pill_bg), 0);
+        s_last_ping[0] = '\0';   /* recolour next tick */
+    }
 
     lv_obj_set_style_bg_color(s_cap_card, lv_color_hex(s_pal->pill_bg), 0);
     lv_obj_set_style_border_color(s_cap_card, lv_color_hex(s_pal->pill_border), 0);
@@ -555,6 +561,21 @@ void muse_charm_ui_build(const muse_charm_cfg_t *cfg)
     lv_obj_set_style_text_color(s_batt_lbl, lv_color_hex(s_pal->text_dim), 0);
     lv_label_set_text(s_batt_lbl, "");
 
+    /* Wi-Fi ping (gateway) + signal, so slow replies can be blamed
+     * correctly: green fast, amber slow, red timeout/very slow. */
+    s_ping_lbl = lv_label_create(s_face);
+    lv_obj_set_style_text_font(s_ping_lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_ping_lbl, lv_color_hex(s_pal->text_dim), 0);
+    lv_obj_set_style_bg_color(s_ping_lbl, lv_color_hex(s_pal->pill_bg), 0);
+    lv_obj_set_style_bg_opa(s_ping_lbl, LV_OPA_80, 0);
+    lv_obj_set_style_radius(s_ping_lbl, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_hor(s_ping_lbl, 8, 0);
+    lv_obj_set_style_pad_ver(s_ping_lbl, 2, 0);
+    lv_obj_remove_flag(s_ping_lbl, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_align(s_ping_lbl, LV_ALIGN_TOP_MID, 0, 48);
+    lv_label_set_text(s_ping_lbl, "WiFi --ms");
+    s_last_ping[0] = '\0';
+
     /* Left floating Call / Live Voice button (cleanly clear of Tofu). */
     s_call_btn = lv_obj_create(s_face);
     lv_obj_remove_style_all(s_call_btn);
@@ -665,7 +686,8 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
                         bool in_call, bool working, const char *caption,
                         const char *review_pos, bool wifi_ok, int battery_pct,
                         bool usb_power, bool charging, bool speaker_on,
-                        bool paired, const char *ble_name)
+                        bool paired, const char *ble_name,
+                        int wifi_ping_ms, int wifi_rssi)
 {
     if (!s_face) return;
     if (s_flash_on) muse_state_poke();
@@ -817,6 +839,23 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
         strlcpy(s_last_batt, bbuf, sizeof(s_last_batt));
         lv_label_set_text(s_batt_lbl, s_last_batt);
         lv_obj_set_flag(s_batt_lbl, LV_OBJ_FLAG_HIDDEN, bbuf[0] == '\0');
+    }
+
+    if (s_ping_lbl) {
+        char pbuf[40];
+        if (!wifi_ok) snprintf(pbuf, sizeof(pbuf), "WiFi off");
+        else if (wifi_ping_ms == -1) snprintf(pbuf, sizeof(pbuf), "WiFi timeout %ddBm", wifi_rssi);
+        else if (wifi_ping_ms < 0) snprintf(pbuf, sizeof(pbuf), "WiFi --ms %ddBm", wifi_rssi);
+        else snprintf(pbuf, sizeof(pbuf), "WiFi %dms %ddBm", wifi_ping_ms, wifi_rssi);
+        if (strcmp(pbuf, s_last_ping) != 0) {
+            strlcpy(s_last_ping, pbuf, sizeof(s_last_ping));
+            lv_label_set_text(s_ping_lbl, s_last_ping);
+            lv_obj_align(s_ping_lbl, LV_ALIGN_TOP_MID, 0, 48);
+            uint32_t col = !wifi_ok || wifi_ping_ms == -1 || wifi_ping_ms >= 200 ? 0xD6455D :
+                           wifi_ping_ms >= 80 ? 0xD98A00 : 0x1E9E6A;
+            if (wifi_ok && wifi_ping_ms < -1) col = s_pal->text_dim;
+            lv_obj_set_style_text_color(s_ping_lbl, lv_color_hex(col), 0);
+        }
     }
 
     /* Clean translucent lower caption card. */

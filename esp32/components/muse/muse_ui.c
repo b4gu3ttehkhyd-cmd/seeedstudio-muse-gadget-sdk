@@ -116,6 +116,8 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #endif
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
 #include "muse_review.h"
+#include "esp_netif.h"
+#include "ping/ping_sock.h"
 #endif
 #if CONFIG_MUSE_APP_VIEW
 #include "muse_app_view.h"
@@ -4105,6 +4107,68 @@ static void volume_watch(void)
     }
 }
 
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+/* Wi-Fi ping for the Charm face: one ICMP echo to the gateway every 5 s.
+ * Gateway latency isolates the local Wi-Fi link (weak signal, pocket
+ * router, modem sleep) from Muse/server slowness. -2 unknown, -1 timeout. */
+static atomic_int s_wifi_ping_ms = -2;
+static atomic_bool s_wifi_ping_busy;
+static int64_t s_wifi_ping_last_us;
+
+static void wifi_ping_success(esp_ping_handle_t hdl, void *args)
+{
+    (void)args;
+    uint32_t elapsed = 0;
+    if (esp_ping_get_profile(hdl, ESP_PING_PROF_TIMEGAP, &elapsed, sizeof(elapsed)) == ESP_OK)
+        atomic_store(&s_wifi_ping_ms, (int)elapsed);
+}
+static void wifi_ping_timeout(esp_ping_handle_t hdl, void *args)
+{
+    (void)hdl; (void)args;
+    atomic_store(&s_wifi_ping_ms, -1);
+}
+static void wifi_ping_end(esp_ping_handle_t hdl, void *args)
+{
+    (void)args;
+    esp_ping_delete_session(hdl);
+    atomic_store(&s_wifi_ping_busy, false);
+}
+static int wifi_ping_poll(bool connected)
+{
+    if (!connected) {
+        atomic_store(&s_wifi_ping_ms, -2);
+        return -2;
+    }
+    int64_t now = esp_timer_get_time();
+    if (!atomic_load(&s_wifi_ping_busy) && now - s_wifi_ping_last_us >= 5000000) {
+        esp_netif_t *netif = esp_netif_get_default_netif();
+        esp_netif_ip_info_t info;
+        if (netif && esp_netif_get_ip_info(netif, &info) == ESP_OK && info.gw.addr) {
+            esp_ping_config_t config = ESP_PING_DEFAULT_CONFIG();
+            config.count = 1;
+            config.timeout_ms = 2000;
+            config.data_size = 32;
+            IP_SET_TYPE_VAL(config.target_addr, IPADDR_TYPE_V4);
+            ip_2_ip4(&config.target_addr)->addr = info.gw.addr;
+            esp_ping_callbacks_t cbs = {
+                .on_ping_success = wifi_ping_success,
+                .on_ping_timeout = wifi_ping_timeout,
+                .on_ping_end = wifi_ping_end,
+            };
+            esp_ping_handle_t ping;
+            atomic_store(&s_wifi_ping_busy, true);
+            s_wifi_ping_last_us = now;
+            if (esp_ping_new_session(&config, &cbs, &ping) != ESP_OK ||
+                esp_ping_start(ping) != ESP_OK) {
+                atomic_store(&s_wifi_ping_busy, false);
+                atomic_store(&s_wifi_ping_ms, -1);
+            }
+        }
+    }
+    return atomic_load(&s_wifi_ping_ms);
+}
+#endif
+
 static void frame_tick_body(void)
 {
 #if CONFIG_MUSE_PIXEL_AVATAR
@@ -4258,7 +4322,12 @@ static void frame_tick_body(void)
                            muse_voice_in_call() && !muse_voice_ptt_call(),   /* PTT is a turn, not a call: no Live/end-call face */ muse_voice_call_view() == MUSE_VOICE_VIEW_WORKING,
                            shown, rev_pos, ws.state == MUSE_WIFI_CONNECTED,
                            pw.battery_pct, pw.usb, pw.charging, muse_settings_speaker_on(),
-                           hs.state != MUSE_HATCH_NOT_SET, bs.name);
+                           hs.state != MUSE_HATCH_NOT_SET, bs.name,
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+                           wifi_ping_poll(ws.state == MUSE_WIFI_CONNECTED), ws.rssi);
+#else
+                           -2, ws.rssi);
+#endif
         return;
     }
 #endif

@@ -32,7 +32,8 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
                         bool in_call, bool working, const char *caption,
                         const char *review_pos, bool wifi_ok, int battery_pct,
                         bool usb_power, bool charging, bool speaker_on,
-                        bool paired, const char *ble_name);
+                        bool paired, const char *ble_name,
+                        int wifi_ping_ms, int wifi_rssi);
 
 /* Trigger Tofu's cute tap bounce & heart pop. */
 void muse_charm_ui_pet(float now_s);

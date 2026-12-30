@@ -2070,6 +2070,10 @@ typedef struct {
      * with no speech gives Muse's VAD nothing to answer. */
     int64_t gate_until;
     bool press_speech;
+    /* Watcher PTT is one turn, not a call: after release it ends itself
+     * once the reply has drained (or nothing was heard). */
+    bool ptt_released;
+    int64_t ptt_released_at, ptt_done_since;
 } call_ui_t;
 
 static void call_view(muse_voice_view_t view);
@@ -2126,6 +2130,15 @@ static void call_input(call_ui_t *c)
 #endif
         } else if (!c->ptt && ev.type == MUSE_PTT_DOWN) {
             c->hung_up = true;
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        } else if (c->ptt && ev.type == MUSE_PTT_DOWN && !c->held) {
+            /* One press after the hold turns the PTT turn off. It never
+             * needs the Call button, and it does not start another turn. */
+            finish_release(c);
+            c->hung_up = true;
+            muse_state_set_caption("%s", "");
+            ESP_LOGI(TAG, "wheel press: PTT turn ended");
+#endif
         } else if (c->ptt && ev.type == MUSE_PTT_DOWN) {
             finish_release(c);   /* old press closes before the new one opens */
             ++c->press;
@@ -2137,6 +2150,8 @@ static void call_input(call_ui_t *c)
             c->awaiting = false;
         } else if (c->ptt && ev.type == MUSE_PTT_UP && c->held) {
             c->held = false;
+            c->ptt_released = true;
+            c->ptt_released_at = esp_timer_get_time();
             muse_state_set_level(0);
             if (!c->press_speech) muse_state_set_caption("Didn't catch that");
             call_view(c->live ? MUSE_VOICE_VIEW_THINKING : MUSE_VOICE_VIEW_CONNECTING);
@@ -2153,10 +2168,16 @@ static void call_input(call_ui_t *c)
         esp_timer_get_time() >= c->release_until)) finish_release(c);
     if (c->hung_up && !c->give_up) {
         c->held = false;
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        /* A PTT turn is already over for the user: idle face at once and
+         * only a short teardown wait, never a 20 s call hang-up. */
+        c->give_up = esp_timer_get_time() + (c->ptt ? 3000000 : CALL_END_WAIT_US);
+#else
         c->give_up = esp_timer_get_time() + CALL_END_WAIT_US;
+#endif
         muse_voice_call_end();
         muse_state_set_level(0);
-        call_view(MUSE_VOICE_VIEW_ENDING);
+        call_view(c->ptt ? MUSE_VOICE_VIEW_READY : MUSE_VOICE_VIEW_ENDING);
         muse_state_set_caption(c->ptt ? "" : "Hanging up...");   /* PTT: no call wording */
     }
 }
@@ -2452,10 +2473,35 @@ static void run_call(bool ptt, size_t waking_chunks)
         if (ptt && !c.held && !status.sending &&
             ((!status.heard && !status.reply_open) || (status.reply_done && !speaking))) c.awaiting = false;
         if (ptt && (status.heard || status.reply_open) && !status.reply_done) c.awaiting = true;
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        /* PTT auto-ends: no Call/end button needed after the reply. The
+         * short grace lets the speaker tail and any last audio drain;
+         * speaking again cancels it. Silent, lost and unanswered turns
+         * end too instead of leaving a session hanging. */
+        if (ptt && c.ptt_released && !c.held && !c.release_until && !c.hung_up) {
+            int64_t since_release = now - c.ptt_released_at;
+            bool finished = !status.sending && !speaking && !n &&
+                (status.reply_done || status.reply_lost || status.overflow ||
+                 (!c.press_speech && !status.heard && !status.reply_open) ||
+                 (!status.heard && !status.reply_open && since_release > 20000000) ||
+                 since_release > 120000000);
+            if (finished) {
+                if (!c.ptt_done_since) c.ptt_done_since = now;
+                else if (now - c.ptt_done_since > 1200000) {
+                    c.hung_up = true;
+                    c.awaiting = false;
+                    muse_state_set_caption("%s", "");
+                    ESP_LOGI(TAG, "PTT turn auto-ended after reply");
+                }
+            } else {
+                c.ptt_done_since = 0;
+            }
+        }
+#endif
         /* Speaking first: background work (server hold, working, awaiting)
          * never flaps the face to thinking while speech is playing or just
          * paused between phrases (Phase 2). */
-        muse_voice_view_t view = c.hung_up ? MUSE_VOICE_VIEW_ENDING :
+        muse_voice_view_t view = c.hung_up ? (ptt ? MUSE_VOICE_VIEW_READY : MUSE_VOICE_VIEW_ENDING) :
             !c.live ? MUSE_VOICE_VIEW_CONNECTING :
             ptt && c.held ? (mic ? MUSE_VOICE_VIEW_LISTENING : MUSE_VOICE_VIEW_THINKING) :
             (speaking || (!c.reply_muted && now < caption_until)) ? MUSE_VOICE_VIEW_SPEAKING :
@@ -2465,7 +2511,7 @@ static void run_call(bool ptt, size_t waking_chunks)
             status.working ? MUSE_VOICE_VIEW_WORKING : MUSE_VOICE_VIEW_READY;
         if (ptt && view == MUSE_VOICE_VIEW_READY && muse_voice_call_view() != view) {
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
-            muse_state_set_caption("Hold wheel to talk");
+            muse_state_set_caption(c.ptt_released ? "" : "Hold wheel to talk");
 #else
             muse_state_set_caption("Hold yellow to talk");
 #endif
@@ -2518,7 +2564,7 @@ static void run_call(bool ptt, size_t waking_chunks)
 #endif
     muse_state_set_level(0);
     s_monitor_db = -100.0f;
-    if (!atomic_load(&s_shutdown)) go_idle(ended && text[0] ? text : "Call ended");
+    if (!atomic_load(&s_shutdown)) go_idle(ended && text[0] ? text : ptt ? "" : "Call ended");
     atomic_store(&s_call_view, MUSE_VOICE_VIEW_NONE);
     atomic_store(&s_ptt_call, false);
 }

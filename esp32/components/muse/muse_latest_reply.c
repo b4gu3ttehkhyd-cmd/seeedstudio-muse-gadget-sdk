@@ -269,7 +269,9 @@ static void refresh_history(void)
     if (!user) user = heap_caps_malloc(MUSE_HISTORY_USER_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!reply) reply = heap_caps_malloc(MUSE_HISTORY_REPLY_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!user || !reply) return;
-    for (int i = 0; i < count; i++) {
+    /* muse_history_get(0) is the newest turn; compose oldest first so the
+     * page reads chronologically, with the latest exchange at the end. */
+    for (int i = count - 1; i >= 0; i--) {
         if (!muse_history_get(i, user, MUSE_HISTORY_USER_CAP, reply, MUSE_HISTORY_REPLY_CAP)) break;
         if (user[0]) {
             strlcat(buf, "You: ", HISTORY_BUF_CAP);
@@ -281,7 +283,7 @@ static void refresh_history(void)
             strlcat(buf, reply, HISTORY_BUF_CAP);
             strlcat(buf, "\n", HISTORY_BUF_CAP);
         }
-        if (i + 1 < count) strlcat(buf, "\n", HISTORY_BUF_CAP);
+        if (i > 0) strlcat(buf, "\n", HISTORY_BUF_CAP);
     }
     muse_text_strip_markdown(buf, 0);
     muse_text_to_caption(buf, HISTORY_BUF_CAP);
@@ -289,7 +291,12 @@ static void refresh_history(void)
     lv_obj_set_style_text_font(s_history_label, s_font_for(buf), 0);
     lv_label_set_text_static(s_history_label, buf);
     lv_obj_update_layout(s_history_scroll);
-    lv_obj_scroll_to_y(s_history_scroll, y, LV_ANIM_OFF);
+    /* Chronological order puts the latest at the end: open there, but do
+     * not yank the page while it is being read. */
+    if (!s_pages_shown || s_active_tile != s_history_tile)
+        lv_obj_scroll_to_y(s_history_scroll, LV_COORD_MAX, LV_ANIM_OFF);
+    else
+        lv_obj_scroll_to_y(s_history_scroll, y, LV_ANIM_OFF);
 }
 
 static void refresh_notes(void)
