@@ -493,6 +493,18 @@ static void set_asleep(bool asleep, const char *why)
     if (asleep != muse_state_asleep()) {
         ESP_LOGI(TAG, "%s (%s)", asleep ? "sleeping" : "waking", why);
         muse_state_set_asleep(asleep);
+#if CONFIG_MUSE_REALTIME_VOICE
+        if (asleep && (muse_voice_in_call() || atomic_load(&s_call_pending))) {
+            /* Closing the screen is Jeffrey's intentional hang-up: end the
+             * live call (mic/audio stop, back to idle on wake) instead of
+             * leaving it running behind a dark panel. Auto-sleep never
+             * reaches here in a call (check_sleep vetoes it), so the
+             * longer pause before auto-ending with the screen on is
+             * unchanged. */
+            ESP_LOGI(TAG, "screen closed in a call: ending the call");
+            post(MUSE_PTT_END_CALL, false);
+        }
+#endif
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
         if (asleep) {
             muse_review_close();   /* auto-sleep too: waking shows the live caption */
