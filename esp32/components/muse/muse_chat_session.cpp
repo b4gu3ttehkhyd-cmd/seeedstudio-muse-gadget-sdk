@@ -374,6 +374,7 @@ EXT_RAM_BSS_ATTR static pending_t s_pending;
  * plays twice. RAM only: live chat is fetched over Wi-Fi, not stored. */
 static char s_live_seen[16][80];
 static int s_live_seen_next;
+static uint32_t s_live_user_turn;  /* main-chat user row awaiting its reply, for the Chat page */
 static bool live_seen(const char *id)
 {
     for (auto &seen : s_live_seen) {
@@ -2534,7 +2535,8 @@ static void incoming_play(uint32_t gen)
     }
     memcpy(s_turn.user_ids, s_pending.ids, sizeof(s_turn.user_ids));
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
-    muse_history_add_user(s_turn.review, "(main chat)");
+    if (s_live_user_turn) { s_turn.review = s_live_user_turn; s_live_user_turn = 0; }
+    else muse_history_add_user(s_turn.review, "(main chat)");
 #endif
     s_turn.phase = P_WAIT_REPLY;
     s_turn.chat_posted = s_turn.acked = s_turn.incoming = true;
@@ -2588,6 +2590,21 @@ static void on_event(cJSON *line)
             muse_state_set_presence(presence, cJSON_GetStringValue(cJSON_GetObjectItem(payload, "activity_text")));
         }
     }
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    if (!strcmp(event, "message.user") && s_turn.phase == P_IDLE) {
+        /* A main-chat message typed elsewhere: show it on the Chat page
+         * (RAM only, live over Wi-Fi; nothing stored). */
+        const char *id = msg_id(payload, line);
+        const char *text = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "display_text"));
+        if (!text || !text[0]) text = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "content"));
+        if (text && text[0] && !(id && live_seen(id))) {
+            if (id) live_remember(id);
+            s_live_user_turn = muse_review_turn();
+            muse_history_add_user(s_live_user_turn, text);
+        }
+        return;
+    }
+#endif
     if (!strcmp(event, "widget.state_updated")) {
         muse_options_receive(payload);
         return;

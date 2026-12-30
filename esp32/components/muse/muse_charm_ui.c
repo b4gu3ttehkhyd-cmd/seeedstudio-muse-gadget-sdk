@@ -144,40 +144,61 @@ static char s_last_batt[24];
 static char s_last_rev[24];
 
 #if CONFIG_MUSE_TOFU_AVATAR
-static uint8_t *s_tofu_buf;
+/* Decoded-frame cache: idle/talk ping-pong between a few frames, so an
+ * LRU of 4 in PSRAM avoids re-decoding RLE on every frame change. */
+#define TOFU_CACHE_SLOTS 4
+static uint8_t *s_tofu_cache[TOFU_CACHE_SLOTS];
+static int s_tofu_cache_id[TOFU_CACHE_SLOTS] = {-1, -1, -1, -1};
+static uint8_t s_tofu_cache_age[TOFU_CACHE_SLOTS];
 static lv_image_dsc_t s_tofu_dsc;
 static int s_last_frame = -1;
 
-static void ensure_tofu_buf(void)
+static uint8_t *tofu_cache_slot(int id, bool *hit)
 {
-    if (s_tofu_buf) return;
-    size_t cap = (size_t)TOFU_SPRITE_MAX_W * (size_t)TOFU_SPRITE_MAX_H * 3u;
-#ifdef ESP_PLATFORM
-    s_tofu_buf = (uint8_t *)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_tofu_buf) {
-        s_tofu_buf = (uint8_t *)heap_caps_malloc(cap, MALLOC_CAP_8BIT);
+    int victim = 0;
+    for (int i = 0; i < TOFU_CACHE_SLOTS; i++) {
+        if (s_tofu_cache[i] && s_tofu_cache_id[i] == id) {
+            s_tofu_cache_age[i] = 0;
+            *hit = true;
+            return s_tofu_cache[i];
+        }
+        if (s_tofu_cache_age[i] > s_tofu_cache_age[victim]) victim = i;
     }
+    *hit = false;
+    if (!s_tofu_cache[victim]) {
+        size_t cap = (size_t)TOFU_SPRITE_MAX_W * (size_t)TOFU_SPRITE_MAX_H * 3u;
+#ifdef ESP_PLATFORM
+        s_tofu_cache[victim] = (uint8_t *)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_tofu_cache[victim])
+            s_tofu_cache[victim] = (uint8_t *)heap_caps_malloc(cap, MALLOC_CAP_8BIT);
 #else
-    s_tofu_buf = (uint8_t *)malloc(cap);
+        s_tofu_cache[victim] = (uint8_t *)malloc(cap);
 #endif
+        if (!s_tofu_cache[victim]) return NULL;
+    }
+    for (int i = 0; i < TOFU_CACHE_SLOTS; i++) if (s_tofu_cache_age[i] < 250) s_tofu_cache_age[i]++;
+    s_tofu_cache_age[victim] = 0;
+    s_tofu_cache_id[victim] = id;
+    return s_tofu_cache[victim];
 }
 
 static void set_tofu_frame(tofu_frame_id_t id)
 {
     if (!s_tofu || (int)id == s_last_frame || id >= TOFU_FRAME_COUNT) return;
-    ensure_tofu_buf();
-    if (!s_tofu_buf) return;
+    bool cache_hit = false;
+    uint8_t *buf = tofu_cache_slot((int)id, &cache_hit);
+    if (!buf) return;
 
     const tofu_sprite_frame_t *f = &g_tofu_frames[id];
     uint32_t px_count = (uint32_t)f->w * (uint32_t)f->h;
-    uint8_t *rgb_out = s_tofu_buf;
-    uint8_t *a_out = s_tofu_buf + px_count * 2u;
+    uint8_t *rgb_out = buf;
+    uint8_t *a_out = buf + px_count * 2u;
     const uint8_t *pal = f->palette;
     const uint8_t *in = f->rle;
     uint32_t in_pos = 0;
     uint32_t out_px = 0;
 
-    while (in_pos < f->rle_size && out_px < px_count) {
+    while (!cache_hit && in_pos < f->rle_size && out_px < px_count) {
         uint8_t ctrl = in[in_pos++];
         if (ctrl & 0x80u) {
             uint32_t count = (uint32_t)(ctrl & 0x7Fu) + 3u;
@@ -214,7 +235,7 @@ static void set_tofu_frame(tofu_frame_id_t id)
     s_tofu_dsc.header.h = f->h;
     s_tofu_dsc.header.stride = (uint32_t)f->w * 2u;
     s_tofu_dsc.data_size = px_count * 3u;
-    s_tofu_dsc.data = s_tofu_buf;
+    s_tofu_dsc.data = buf;
 
     s_last_frame = (int)id;
     lv_image_set_src(s_tofu, &s_tofu_dsc);
@@ -682,6 +703,16 @@ void muse_charm_ui_build(const muse_charm_cfg_t *cfg)
     s_flash_on = false;
 }
 
+/* Integer sine: sin(now_s * milli/1000) * 256, 64-entry table. */
+static int sin_q8(float now_s, int milli)
+{
+    static const int8_t tab[16] = {0,25,50,74,98,120,141,160,177,192,204,213,221,226,230,231};
+    int phase = (int)(now_s * (float)milli * 0.010186f) & 63;  /* turns*64 approx */
+    int q = phase >> 4, r = phase & 15;
+    int v = (q & 1) ? tab[15 - r] : tab[r];
+    return ((q & 2) ? -v : v) * 256 / 231;
+}
+
 void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
                         bool in_call, bool working, const char *caption,
                         const char *review_pos, bool wifi_ok, int battery_pct,
@@ -708,16 +739,22 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
 
     /* Bezel halo: gentle full ring when idle, spinning pastel arc when thinking,
      * audio-reactive progress ring when listening/speaking. */
-    if (mode == MUSE_MODE_THINKING) {
-        int a0 = (int)(now_s * 240.0f) % 360;
-        lv_arc_set_angles(s_halo, a0, a0 + 84);
-    } else if (mode == MUSE_MODE_LISTENING || mode == MUSE_MODE_SPEAKING) {
-        int span = 120 + (int)(level * 240.0f);
-        if (span > 360) span = 360;
-        int half = span / 2;
-        lv_arc_set_angles(s_halo, 360 - half, half);
-    } else {
-        lv_arc_set_angles(s_halo, 0, 360);
+    {
+        static int s_halo_a0 = -1, s_halo_a1 = -1;
+        int a0 = 0, a1 = 360;
+        if (mode == MUSE_MODE_THINKING) {
+            a0 = ((int)(now_s * 240.0f) / 6 * 6) % 360;  /* 6-degree steps: fewer dirty rects */
+            a1 = a0 + 84;
+        } else if (mode == MUSE_MODE_LISTENING || mode == MUSE_MODE_SPEAKING) {
+            int span = 120 + (int)(level * 240.0f);
+            if (span > 360) span = 360;
+            span = span / 8 * 8;
+            a0 = 360 - span / 2; a1 = span / 2;
+        }
+        if (a0 != s_halo_a0 || a1 != s_halo_a1) {
+            s_halo_a0 = a0; s_halo_a1 = a1;
+            lv_arc_set_angles(s_halo, a0, a1);
+        }
     }
 
     /* Animate Tofu's pose & pastel aura disc. */
@@ -729,16 +766,17 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
         ty -= 3 + (int)(level * 4.0f);
         aura_d = s_aura_base_d + 8 + (int)(level * 26.0f);
     } else if (mode == MUSE_MODE_THINKING) {
-        tx = (int)lroundf(sinf(now_s * 2.2f) * 2.0f);
-        ty -= (int)lroundf((sinf(now_s * 2.0f) + 1.0f) * 2.0f);
-        aura_d = s_aura_base_d + (int)lroundf(sinf(now_s * 2.6f) * 8.0f);
+        tx = sin_q8(now_s, 2200) * 2 / 256;
+        ty -= (sin_q8(now_s, 2000) + 256) * 2 / 256;
+        aura_d = s_aura_base_d + sin_q8(now_s, 2600) * 8 / 256;
     } else if (mode == MUSE_MODE_SPEAKING) {
-        ty -= (int)lroundf(level * 6.0f + fabsf(sinf(now_s * 5.0f)) * 1.5f);
+        int sn = sin_q8(now_s, 5000); if (sn < 0) sn = -sn;
+        ty -= (int)(level * 6.0f) + sn * 3 / 512;
         aura_d = s_aura_base_d + 6 + (int)(level * 22.0f);
     } else {
-        /* Gentle breathing float while idle. */
-        ty += (int)lroundf(sinf(now_s * 2.1f) * 2.5f);
-        aura_d = s_aura_base_d + (int)lroundf(sinf(now_s * 2.1f) * 4.0f);
+        int sn = sin_q8(now_s, 2100);
+        ty += sn * 5 / 512;
+        aura_d = s_aura_base_d + sn * 4 / 256;
     }
 
     /* Touch reaction (shy/kiss) in place: no hop, and a happy state from a
@@ -781,11 +819,16 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
 
     /* Thinking sparkles beside Tofu's head. */
     bool show_dots = (mode == MUSE_MODE_THINKING);
-    for (int i = 0; i < 3; i++) {
-        lv_obj_set_flag(s_dots[i], LV_OBJ_FLAG_HIDDEN, !show_dots);
-        if (show_dots) {
-            int dy = (int)lroundf(sinf(now_s * 5.2f - (float)i * 0.9f) * 6.0f);
-            lv_obj_align(s_dots[i], LV_ALIGN_CENTER, 58 + i * 15, -104 + dy);
+    {
+        static bool s_dots_shown;
+        static int s_dot_dy[3] = {999, 999, 999};
+        if (show_dots != s_dots_shown) {
+            s_dots_shown = show_dots;
+            for (int i = 0; i < 3; i++) lv_obj_set_flag(s_dots[i], LV_OBJ_FLAG_HIDDEN, !show_dots);
+        }
+        if (show_dots) for (int i = 0; i < 3; i++) {
+            int dy = sin_q8(now_s - (float)i * 0.173f, 5200) * 6 / 256;
+            if (dy != s_dot_dy[i]) { s_dot_dy[i] = dy; lv_obj_align(s_dots[i], LV_ALIGN_CENTER, 58 + i * 15, -104 + dy); }
         }
     }
 
@@ -809,7 +852,13 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
     }
 
     /* Top status pill: Wi-Fi dot + state label + battery. */
-    lv_obj_set_style_bg_color(s_wifi_dot, lv_color_hex(wifi_ok ? 0x4BD4A0 : 0xF48A6B), 0);
+    {
+        static int s_wifi_dot_state = -1;
+        if ((int)wifi_ok != s_wifi_dot_state) {
+            s_wifi_dot_state = wifi_ok;
+            lv_obj_set_style_bg_color(s_wifi_dot, lv_color_hex(wifi_ok ? 0x4BD4A0 : 0xF48A6B), 0);
+        }
+    }
     const char *st = "Tofu";
     if (!paired && ble_name && ble_name[0]) {
         st = ble_name;
@@ -842,6 +891,9 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
     }
 
     if (s_ping_lbl) {
+        static int s_ping_key[3] = {999, 999, 999};
+        if (s_ping_key[0] == wifi_ok && s_ping_key[1] == wifi_ping_ms && s_ping_key[2] == wifi_rssi) goto ping_done;
+        s_ping_key[0] = wifi_ok; s_ping_key[1] = wifi_ping_ms; s_ping_key[2] = wifi_rssi;
         char pbuf[40];
         if (!wifi_ok) snprintf(pbuf, sizeof(pbuf), "WiFi off");
         else if (wifi_ping_ms == -1) snprintf(pbuf, sizeof(pbuf), "WiFi timeout %ddBm", wifi_rssi);
@@ -856,15 +908,20 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
             if (wifi_ok && wifi_ping_ms < -1) col = s_pal->text_dim;
             lv_obj_set_style_text_color(s_ping_lbl, lv_color_hex(col), 0);
         }
+        ping_done:;
     }
 
     /* Clean translucent lower caption card. */
-    char clean_cap[MUSE_CAPTION_MAX];
-    sanitize_caption(caption, clean_cap, sizeof(clean_cap));
-    if (strcmp(clean_cap, s_last_caption) != 0) {
+    static char s_last_raw_cap[MUSE_CAPTION_MAX];
+    if (strcmp(caption ? caption : "", s_last_raw_cap) != 0) {
+        strlcpy(s_last_raw_cap, caption ? caption : "", sizeof(s_last_raw_cap));
+        char clean_cap[MUSE_CAPTION_MAX];
+        sanitize_caption(caption, clean_cap, sizeof(clean_cap));
+        if (strcmp(clean_cap, s_last_caption) != 0) {
         strlcpy(s_last_caption, clean_cap, sizeof(s_last_caption));
-        lv_label_set_text(s_cap_lbl, s_last_caption);
-        lv_obj_set_flag(s_cap_card, LV_OBJ_FLAG_HIDDEN, s_last_caption[0] == '\0');
+            lv_label_set_text(s_cap_lbl, s_last_caption);
+            lv_obj_set_flag(s_cap_card, LV_OBJ_FLAG_HIDDEN, s_last_caption[0] == '\0');
+        }
     }
 
     const char *rev = review_pos ? review_pos : "";

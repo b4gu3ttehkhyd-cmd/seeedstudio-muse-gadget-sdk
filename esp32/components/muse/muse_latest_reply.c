@@ -263,7 +263,7 @@ static void refresh_history(void)
     buf[0] = '\0';
     int count = muse_history_count();
     if (!count) {
-        strlcpy(buf, "No chats yet.\n\nHold the wheel and talk, then swipe back here.", HISTORY_BUF_CAP);
+        strlcpy(buf, "No chat yet.\n\nMain-chat messages appear here live over Wi-Fi. Nothing is stored on the Charm.", HISTORY_BUF_CAP);
     }
     static char *user, *reply;   /* PSRAM scratch, LVGL task only */
     if (!user) user = heap_caps_malloc(MUSE_HISTORY_USER_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -279,7 +279,7 @@ static void refresh_history(void)
             strlcat(buf, "\n", HISTORY_BUF_CAP);
         }
         if (reply[0]) {
-            strlcat(buf, "Muse: ", HISTORY_BUF_CAP);
+            strlcat(buf, "Tofu: ", HISTORY_BUF_CAP);
             strlcat(buf, reply, HISTORY_BUF_CAP);
             strlcat(buf, "\n", HISTORY_BUF_CAP);
         }
@@ -490,7 +490,7 @@ const char *muse_latest_reply_page_name(lv_obj_t *tile)
 {
     if (!tile) return NULL;
 #if WATCHER_PAGES
-    if (tile == s_history_tile) return "history";
+    if (tile == s_history_tile) return "chat";
     if (tile == s_notes_tile) return "notes";
     if (tile == s_gallery_tile) return "gallery";
 #endif
@@ -563,7 +563,7 @@ bool muse_latest_reply_goto(const char *page)
 {
     lv_obj_t *tile = NULL;
 #if WATCHER_PAGES
-    if (!strcmp(page, "history")) tile = s_history_tile;
+    if (!strcmp(page, "chat") || !strcmp(page, "history")) tile = s_history_tile;
     else if (!strcmp(page, "notes")) tile = s_notes_tile;
     else if (!strcmp(page, "gallery")) tile = s_gallery_tile;
     else
@@ -590,7 +590,7 @@ void muse_latest_reply_build(lv_obj_t *tileview, muse_latest_reply_font_t font_f
 #if WATCHER_PAGES
     /* Left of the face, nearest first when swiping right: latest reply,
      * gallery, notes, history. Columns run the other way. */
-    s_history_tile = make_text_page(tileview, col++, "HISTORY",
+    s_history_tile = make_text_page(tileview, col++, "CHAT",
                                     &s_history_scroll, &s_history_label, height);
     s_notes_tile = make_text_page(tileview, col++, "NOTES",
                                   &s_notes_scroll, &s_notes_label, height);
