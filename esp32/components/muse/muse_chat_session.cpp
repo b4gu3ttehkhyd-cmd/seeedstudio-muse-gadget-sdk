@@ -342,6 +342,7 @@ struct turn_t {
     bool incoming;           /* plays a reply to a request that outlived its turn */
     bool record;             /* Notes record: quiet, marked transcript, no spoken reply */
     bool record_posted;      /* the marked "This is a record: ..." message has gone */
+    int64_t record_poll_us;  /* last /chat/history poll for its transcript */
     char *record_text;       /* its transcript, from the message.user echo (PSRAM) */
 #if CONFIG_MUSE_PHOTO_NOTES
     char *photo;             /* base64 JPEG to send after the note's audio, freed once sent or dropped */
@@ -1387,10 +1388,15 @@ static bool ensure_connected(void)
  * reconnect) and when the CHAT page opens (CMD_HISTORY). */
 static void history_fetch_now(void)
 {
-    if (!s_history_want || !s_connected || s_turn.phase != P_IDLE || call_busy()) return;
+    /* A record waiting for its transcript polls history too: the
+     * subscription echo of an audio turn may carry no text (or never
+     * come), while the history row names the acked user message. */
+    bool record_poll = s_turn.record && !s_turn.record_posted && s_turn.phase == P_WAIT_REPLY;
+    if (!s_history_want || !s_connected || (s_turn.phase != P_IDLE && !record_poll) || call_busy()) return;
     for (auto &st : s_streams) if (st.kind == K_HISTORY) { s_history_want = false; return; }
     int64_t t = now_us();
-    if (s_history_last_us && t - s_history_last_us < 15000000LL) return;   /* throttle; also breaks a fetch/reconnect loop */
+    int64_t throttle = record_poll ? 5000000LL : 15000000LL;
+    if (s_history_last_us && t - s_history_last_us < throttle) return;   /* throttle; also breaks a fetch/reconnect loop */
     s_history_want = false;
     s_history_last_us = t;
     if (!open_stream(K_HISTORY, "GET", "/chat/history?limit=8", nullptr, "application/json", nullptr, true)) {
@@ -2480,6 +2486,91 @@ static const char *reply_text(cJSON *payload, const char *id, char **owned)
 }
 
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+/* A user row's transcript, wherever the server put it: display_text, a
+ * plain content/text string, content blocks, or the transcript's user
+ * row. An audio turn's echo may carry none of the top-level fields
+ * until transcription lands, which is why the record path also polls
+ * /chat/history. Release *owned with free(). */
+static const char *user_text(cJSON *payload, char **owned)
+{
+    *owned = nullptr;
+    const char *keys[] = { "display_text", "content", "text", "transcript_text" };
+    for (const char *k : keys) {
+        const char *text = cJSON_GetStringValue(cJSON_GetObjectItem(payload, k));
+        if (text && text[0]) return text;
+    }
+    size_t used = 0;
+    auto take = [&](const char *text) {
+        if (!text || !text[0]) return;
+        if (!*owned) {
+            *owned = static_cast<char *>(psram_alloc(TEXT_MAX));
+            if (!*owned) return;
+            (*owned)[0] = '\0';
+        }
+        size_t room = TEXT_MAX - 1 - used;
+        if (used && room) { (*owned)[used++] = ' '; room--; }
+        size_t n = whole_chars(text, strnlen(text, room));
+        memcpy(*owned + used, text, n);
+        used += n;
+        (*owned)[used] = '\0';
+    };
+    cJSON *block;
+    cJSON_ArrayForEach(block, cJSON_GetObjectItem(payload, "content")) {
+        take(cJSON_GetStringValue(cJSON_GetObjectItem(block, "text")));
+        take(cJSON_GetStringValue(cJSON_GetObjectItem(block, "transcript")));
+    }
+    if (*owned && (*owned)[0]) return *owned;
+    cJSON *rows = cJSON_GetObjectItem(cJSON_GetObjectItem(payload, "transcript"), "messages");
+    cJSON *row;
+    cJSON_ArrayForEach(row, rows) {
+        const char *role = cJSON_GetStringValue(cJSON_GetObjectItem(row, "role"));
+        if (!role || strcmp(role, "user")) continue;
+        take(cJSON_GetStringValue(cJSON_GetObjectItem(row, "display_text")));
+        take(cJSON_GetStringValue(cJSON_GetObjectItem(row, "content")));
+        cJSON_ArrayForEach(block, cJSON_GetObjectItem(row, "content")) {
+            take(cJSON_GetStringValue(cJSON_GetObjectItem(block, "text")));
+            take(cJSON_GetStringValue(cJSON_GetObjectItem(block, "transcript")));
+        }
+    }
+    return *owned && (*owned)[0] ? *owned : nullptr;
+}
+
+static bool record_placeholder(const char *text)
+{
+    return !text || !text[0] || !strcmp(text, "(voice note)") || !strcmp(text, "(record)") ||
+           !strcmp(text, "[Voice note]") || !strcmp(text, "Voice note") ||
+           !strncmp(text, MUSE_RECORD_PREFIX, sizeof(MUSE_RECORD_PREFIX) - 1);
+}
+
+/* The recording's transcript is in hand (echo or history row): save it
+ * to Notes without the prefix, post it marked to chat, and remember
+ * the row so its conversational reply never plays. */
+static bool record_capture(const char *text, const char *id, const char *from)
+{
+    if (!s_turn.record || s_turn.record_posted || record_placeholder(text)) return false;
+    ESP_LOGI(TAG, "record: transcript captured from %s (%u chars)", from, (unsigned)strlen(text));
+    if (id) { record_parent_remember(id); live_remember(id, s_turn.review); }
+    muse_history_add_user(s_turn.review, text);
+    muse_notes_add(text);   /* Notes page: transcript only, no chat prefix */
+    emit(MUSE_HATCH_EV_HEARD, text);
+    record_post_marked(text);
+    return true;
+}
+
+static bool record_id_match(const char *id)
+{
+    if (!id || !id[0]) return false;
+    for (auto &want : s_turn.user_ids) {
+        if (!want[0]) continue;
+        if (!strcmp(id, want)) return true;
+        size_t n = strlen(want);
+        if (strlen(id) > n && !strcmp(id + strlen(id) - n, want)) return true;   /* prefixed form */
+        size_t m = strlen(id);
+        if (n > m && !strcmp(want + n - m, id)) return true;
+    }
+    return false;
+}
+
 /* GET /chat/history body: {"ok":true,"result":{"chat_events":[{role,
  * display_text,event_name,message_id},...]}} oldest first. Pair each
  * user row with the assistant rows after it into one Chat-page turn;
@@ -2495,6 +2586,26 @@ static void parse_history(const char *body)
         ESP_LOGW(TAG, "chat history: no chat_events in reply");
         cJSON_Delete(root);
         return;
+    }
+    if (s_turn.record && !s_turn.record_posted && s_turn.phase == P_WAIT_REPLY) {
+        /* The recording's own row, named by the chat ack: its history
+         * display_text is the transcript even when the subscription
+         * echo carried none. Newest matching user row wins. */
+        cJSON *row, *match = nullptr;
+        cJSON_ArrayForEach(row, events) {
+            const char *role = cJSON_GetStringValue(cJSON_GetObjectItem(row, "role"));
+            const char *ev = cJSON_GetStringValue(cJSON_GetObjectItem(row, "event_name"));
+            bool user = (role && !strcmp(role, "user")) || (ev && !strcmp(ev, "message.user"));
+            if (user && record_id_match(msg_id(row, nullptr))) match = row;
+        }
+        if (match && !cJSON_IsFalse(cJSON_GetObjectItem(match, "display_text_ready"))) {
+            char *owned = nullptr;
+            const char *text = user_text(match, &owned);
+            record_capture(text, msg_id(match, nullptr), "history");
+            free(owned);
+        } else {
+            ESP_LOGI(TAG, "record: history poll, transcript %s", match ? "not ready" : "row not there yet");
+        }
     }
     uint32_t turn = 0;
     int added = 0;
@@ -2780,18 +2891,24 @@ static void on_event(cJSON *line)
     if (s_turn.record && s_turn.phase == P_WAIT_REPLY && !strcmp(event, "message.user")) {
         /* The recording's transcript echo: post it marked, save it to
          * Notes (HEARD, no prefix on the Charm), remember the row so
-         * its conversational reply never plays. */
+         * its conversational reply never plays. An audio echo may
+         * arrive textless (transcription not landed, or the text sits
+         * in content blocks / the transcript row): then keep waiting
+         * and let the /chat/history poll capture it by acked id. */
         const char *id = msg_id(payload, line);
-        const char *text = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "display_text"));
-        if (!text || !text[0]) text = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "content"));
-        if (id) { record_parent_remember(id); live_remember(id, s_turn.review); }
-        if (text && text[0] && !s_turn.record_posted) {
-            ESP_LOGI(TAG, "record: transcript echo captured (%u chars)", (unsigned)strlen(text));
-            muse_history_add_user(s_turn.review, text);
-            muse_notes_add(text);   /* Notes page: transcript only, no chat prefix */
-            emit(MUSE_HATCH_EV_HEARD, text);
-            record_post_marked(text);
+        if (s_turn.acked && s_turn.user_ids[0][0] && id && !record_id_match(id)) {
+            return;   /* someone else's main-chat row, not this recording */
         }
+        if (id) { record_parent_remember(id); live_remember(id, s_turn.review); }
+        char *owned = nullptr;
+        const char *text = cJSON_IsFalse(cJSON_GetObjectItem(payload, "display_text_ready"))
+                               ? nullptr
+                               : user_text(payload, &owned);
+        if (!record_capture(text, id, "echo")) {
+            ESP_LOGI(TAG, "record: echo without transcript yet (ready=%d), polling history",
+                     (int)!cJSON_IsFalse(cJSON_GetObjectItem(payload, "display_text_ready")));
+        }
+        free(owned);
         return;
     }
     if (s_turn.record && s_turn.phase == P_WAIT_REPLY
@@ -2930,6 +3047,11 @@ static void on_chat_ack(stream_t *s)
     s_turn.acked = true;
     mark(M_ACK);
     ESP_LOGI(TAG, "chat/stream ack: user message %s", s_turn.user_ids[0]);
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    if (s_turn.record && s_turn.user_ids[0][0]) {
+        record_parent_remember(s_turn.user_ids[0]);   /* its reply never plays, echo or not */
+    }
+#endif
     cJSON_Delete(root);
     if (s_option_sending) {
         if (!s_turn.user_ids[0][0]) {
@@ -3195,11 +3317,22 @@ static void check_turn(void)
          * the voice task ends the turn); if no transcript echo came,
          * mark the recording generically rather than leave it
          * unmarked, and never detach/timeout into a spoken reply. */
-        if (!s_turn.record_posted && s_turn.chat_posted && t - s_turn.chat_us > 25000000LL) {
-            ESP_LOGW(TAG, "record: no transcript echo in 25s, posting generic marker");
-            record_post_marked("(voice recording above)");
+        if (!s_turn.record_posted && s_turn.chat_posted) {
+            /* Poll history for the transcript: a long note's echo can
+             * be textless or missing while its history row already
+             * carries the transcript. Generic marker only as a last
+             * resort, well past a long transcription. */
+            if (t - s_turn.chat_us > 4000000LL && t - s_turn.record_poll_us > 5000000LL) {
+                s_turn.record_poll_us = t;
+                s_history_want = true;
+                history_fetch_now();
+            }
+            if (t - s_turn.chat_us > 100000000LL) {
+                ESP_LOGW(TAG, "record: no transcript in 100s, posting generic marker");
+                record_post_marked("(voice recording above)");
+            }
         }
-        if (t - s_turn.chat_us > 60000000LL) turn_done(true);
+        if (t - s_turn.chat_us > 130000000LL) turn_done(true);
         return;
     }
 #endif

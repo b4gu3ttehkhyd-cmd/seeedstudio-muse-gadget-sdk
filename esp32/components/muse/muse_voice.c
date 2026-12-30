@@ -1982,7 +1982,7 @@ static bool record_wait(bool *delivered)
     muse_state_set_mode(MUSE_MODE_THINKING);
     muse_state_set_caption("Saving record...");
     char text[96];
-    int64_t give_up = esp_timer_get_time() + 70000000LL;
+    int64_t give_up = esp_timer_get_time() + 140000000LL;   /* past the session's 100s marker fallback */
     while (esp_timer_get_time() < give_up) {
         muse_state_poke();
         muse_hatch_ev_t ev;
