@@ -1309,9 +1309,16 @@ static void dedicated_buttons(unsigned ev)
         muse_state_poke();
         if (s_power_swallow) set_asleep(false, muse_board->power_button);
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
-        else if (muse_call_owner_active()) {
-            /* The owner's call only: an unproven central's call state shows the call screen but remaps no key,
-             * so power always sleeps the screen and the speaker key toggles the speaker. */
+        else if (muse_call_owner_active()
+#if CONFIG_MUSE_REALTIME_VOICE
+                 && !muse_voice_in_call() && !atomic_load(&s_call_pending)
+                 && !muse_voice_notes_recording()
+#endif
+        ) {
+            /* The owner's BLE call only: an unproven central's call state shows the call screen but remaps no key,
+             * so power always sleeps the screen and the speaker key toggles the speaker. A realtime
+             * Charm voice call/note is never volume-remapped: power sleeps the screen and
+             * set_asleep ends the call/note cleanly. */
             s_power_call = true;
             muse_call_volume_key(-1);
         }
@@ -1759,7 +1766,15 @@ static void input_task(void *arg)
         if (atomic_exchange(&s_call_toggle_req, false)) {
             muse_state_poke();
             set_asleep(false, "call button");
-            if (muse_voice_in_call() || atomic_load(&s_call_pending)) {
+            if (muse_voice_ptt_call()) {
+                /* A leftover PTT session (e.g. screen off/on after PTT) is
+                 * not a hands-free call to toggle off: end it and start a
+                 * fresh hands-free call, so Call never just ends. The
+                 * voice task stashes START_CALL while the PTT teardown
+                 * runs and runs it next. */
+                post(MUSE_PTT_END_CALL, false);
+                post(MUSE_PTT_START_CALL, false);
+            } else if (muse_voice_in_call() || atomic_load(&s_call_pending)) {
                 post(MUSE_PTT_END_CALL, false);
             } else {
                 post(MUSE_PTT_START_CALL, false);

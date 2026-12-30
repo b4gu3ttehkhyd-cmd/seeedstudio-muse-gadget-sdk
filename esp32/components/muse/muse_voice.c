@@ -2224,6 +2224,11 @@ static void call_input(call_ui_t *c)
             continue;
         }
         if (ev.epoch != c->input_epoch) continue;
+        if (ev.type == MUSE_PTT_START_CALL) {
+            s_stashed_start_call = ev;   /* Call pressed during a PTT session: start hands-free after teardown */
+            s_stashed_start_call_valid = true;
+            continue;
+        }
         if (c->hung_up) continue;
         if (ev.type == MUSE_PTT_END_CALL) {
             c->hung_up = true;   /* the Call pill (or blue): the only hang-up */
