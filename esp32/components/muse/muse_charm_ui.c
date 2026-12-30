@@ -21,6 +21,7 @@
 #include "muse_settings.h"
 #include "muse_state.h"
 #include "muse_text.h"
+#include "muse_voice.h"
 #if CONFIG_MUSE_TOFU_AVATAR
 #include "muse_tofu_sprites.h"
 #endif
@@ -125,7 +126,9 @@ static char s_last_ping[40];
 static lv_obj_t *s_call_btn, *s_call_lbl;
 static lv_obj_t *s_flash_btn, *s_flash_overlay;
 static bool s_flash_on;
-static lv_obj_t *s_mute_btn, *s_mute_lbl;
+static lv_obj_t *s_mute_btn, *s_mute_lbl;   /* speaker mute (right button) */
+static lv_obj_t *s_mic_btn, *s_mic_lbl;     /* in-call mic mute pill */
+static int s_last_mic_muted = -1;
 static lv_obj_t *s_cap_card, *s_cap_lbl, *s_rev_lbl;
 
 static int s_tofu_base_y;
@@ -405,6 +408,15 @@ static void on_mute_clicked(lv_event_t *e)
     }
 }
 
+/* In-call mic mute: tap to stop sending mic audio (loud rooms), tap again
+ * to resume listening. Reply audio keeps playing either way. */
+static void on_mic_clicked(lv_event_t *e)
+{
+    (void)e;
+    (void)muse_voice_call_toggle_mic_mute();
+    s_last_mic_muted = -1;   /* restyle on the next tick */
+}
+
 static void style_pill_btn(lv_obj_t *btn, uint32_t bg, uint32_t border)
 {
     lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
@@ -443,6 +455,7 @@ void muse_charm_ui_apply_theme(bool dark)
                                     lv_color_hex(s_last_speaker ? s_pal->text : s_pal->mute_off_fg), 0);
     }
 
+    s_last_mic_muted = -1;   /* mic pill recolours next tick */
     s_last_mode = (muse_mode_t)-1;   /* force state colors refresh next tick */
 }
 
@@ -712,6 +725,29 @@ void muse_charm_ui_build(const muse_charm_cfg_t *cfg)
     lv_label_set_text(chat_lbl, "CHAT");
     lv_obj_center(chat_lbl);
 
+    /* In-call mic mute pill: only visible during a hands-free call, so it
+     * never competes with the speaker-mute button outside one. Red and
+     * labelled "Mic muted" while muted; tap again to unmute. */
+    s_mic_btn = lv_obj_create(s_face);
+    lv_obj_remove_style_all(s_mic_btn);
+    lv_obj_remove_flag(s_mic_btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(s_mic_btn, 124, 44);
+    lv_obj_set_style_radius(s_mic_btn, 22, 0);
+    lv_obj_set_style_bg_color(s_mic_btn, lv_color_hex(s_pal->btn_bg), 0);
+    lv_obj_set_style_bg_opa(s_mic_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_mic_btn, 2, 0);
+    lv_obj_set_style_border_color(s_mic_btn, lv_color_hex(s_pal->pill_border), 0);
+    lv_obj_set_ext_click_area(s_mic_btn, 12);
+    lv_obj_align(s_mic_btn, LV_ALIGN_CENTER, 0, -122);
+    lv_obj_add_event_cb(s_mic_btn, on_mic_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(s_mic_btn, LV_OBJ_FLAG_HIDDEN);
+    s_mic_lbl = lv_label_create(s_mic_btn);
+    lv_obj_set_style_text_font(s_mic_lbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(s_mic_lbl, lv_color_hex(s_pal->text), 0);
+    lv_label_set_text(s_mic_lbl, "Mute mic");
+    lv_obj_center(s_mic_lbl);
+    s_last_mic_muted = -1;
+
     s_flash_overlay = lv_obj_create(s_face);
     lv_obj_remove_style_all(s_flash_overlay);
     lv_obj_set_size(s_flash_overlay, s_w, s_h);
@@ -871,6 +907,22 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
         lv_label_set_text(s_mute_lbl, speaker_on ? LV_SYMBOL_VOLUME_MAX : LV_SYMBOL_MUTE);
     }
 
+    /* In-call mic mute pill: visible only in a hands-free call (in_call
+     * already excludes PTT turns), red while the mic is muted. */
+    bool mic_muted = in_call && muse_voice_call_mic_muted();
+    if (s_mic_btn) {
+        lv_obj_set_flag(s_mic_btn, LV_OBJ_FLAG_HIDDEN, !in_call);
+        if ((int)mic_muted != s_last_mic_muted) {
+            s_last_mic_muted = (int)mic_muted;
+            style_pill_btn(s_mic_btn, mic_muted ? s_pal->call_live_bg : s_pal->btn_bg,
+                           mic_muted ? s_pal->call_live_bg : s_pal->pill_border);
+            lv_obj_set_style_text_color(s_mic_lbl,
+                                        lv_color_hex(mic_muted ? s_pal->call_live_fg : s_pal->text), 0);
+            lv_label_set_text(s_mic_lbl, mic_muted ? "Mic muted" : "Mute mic");
+            lv_obj_center(s_mic_lbl);
+        }
+    }
+
     /* Top status pill: Wi-Fi dot + state label + battery. */
     {
         static int s_wifi_dot_state = -1;
@@ -882,6 +934,8 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
     const char *st = "Tofu";
     if (!paired && ble_name && ble_name[0]) {
         st = ble_name;
+    } else if (mic_muted && mode == MUSE_MODE_LISTENING) {
+        st = "Mic muted";
     } else if (mode == MUSE_MODE_LISTENING) {
         st = "Listening";
     } else if (mode == MUSE_MODE_THINKING) {

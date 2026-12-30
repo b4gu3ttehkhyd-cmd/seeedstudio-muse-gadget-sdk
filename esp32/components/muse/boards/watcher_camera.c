@@ -109,9 +109,14 @@ static UINT jpeg_draw(JDEC *jd, void *bitmap, JRECT *rect)
     const uint8_t *rgb = bitmap;
     for (int y = 0; y < h; y++) {
         int dy = (rect->top + y) * 2;
+        if (dy < 0) continue;
         if (dy >= CAMERA_PREVIEW_SIZE) break;
         for (int x = 0; x < w; x++) {
             int dx = CAMERA_PREVIEW_SIZE - 2 - (rect->left + x) * 2;  /* mirrored: opposite of the Himax frame */
+            /* Mirroring flips the overflow to the left edge: source
+             * columns 206/207 land at dx -2/-4, before the frame buffer.
+             * dx only decreases as x grows, so clip by breaking. */
+            if (dx < 0) break;
             if (dx >= CAMERA_PREVIEW_SIZE) break;
             size_t si = ((size_t)y * w + x) * 3;
             uint16_t px = (uint16_t)(((rgb[si] & 0xF8) << 8) | ((rgb[si + 1] & 0xFC) << 3) | (rgb[si + 2] >> 3));
@@ -496,9 +501,11 @@ static UINT gallery_draw(JDEC *jd, void *bitmap, JRECT *rect)
     const uint8_t *rgb = bitmap;
     for (int y = 0; y < h; y++) {
         int dy = rect->top + y;
+        if (dy < 0) continue;
         if (dy >= s_gallery_rgb_h) break;
         for (int x = 0; x < w; x++) {
             int dx = s_gallery_rgb_w - 1 - (rect->left + x);  /* mirrored, as preview */
+            if (dx < 0) break;   /* mirrored overflow is on the left edge */
             if (dx >= s_gallery_rgb_w) break;
             size_t si = ((size_t)y * w + x) * 3;
             s_gallery_rgb[(size_t)dy * s_gallery_rgb_w + dx] =

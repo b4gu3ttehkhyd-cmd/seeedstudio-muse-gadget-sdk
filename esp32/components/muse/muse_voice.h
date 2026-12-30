@@ -54,6 +54,12 @@ bool muse_voice_in_call(void);
  * (it holds a lit panel until it ends; it never wakes a dark one). Any task. */
 bool muse_voice_reply_holds_panel(void);
 bool muse_voice_ptt_call(void);
+/* In-call mic mute (hands-free call only): muted mic audio is not sent,
+ * so loud surroundings cannot hold endpointing open; reply audio still
+ * plays. Push-to-interrupt is unchanged. Resets at every call start/end,
+ * so the next call always starts unmuted. Any task. */
+bool muse_voice_call_mic_muted(void);
+bool muse_voice_call_toggle_mic_mute(void);   /* returns the new state */
 bool muse_voice_ptt_enabled(void);   /* next press, not the current call */
 /* Send a gallery photo to Muse as its own turn (malloc'd base64 JPEG,
  * ownership taken). Queued for the voice task; the reply plays like a

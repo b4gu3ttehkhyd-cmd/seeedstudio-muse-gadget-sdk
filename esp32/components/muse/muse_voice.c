@@ -375,6 +375,7 @@ static volatile bool s_loopback;
 static volatile bool s_mp3test;
 static atomic_int s_call_view;
 static atomic_bool s_ptt_call;
+static atomic_bool s_call_mic_muted;   /* in-call mic mute; reset each call */
 static atomic_bool s_shutdown;
 static atomic_bool s_reply_waiting;
 static atomic_bool s_wifi_turn;   /* the voice task runs a turn over Wi-Fi (muse_voice_wifi_busy) */
@@ -400,6 +401,22 @@ bool muse_voice_reply_holds_panel(void)
     return false;
 }
 bool muse_voice_ptt_call(void) { return muse_voice_in_call() && atomic_load(&s_ptt_call); }
+bool muse_voice_call_mic_muted(void)
+{
+    return muse_voice_in_call() && !atomic_load(&s_ptt_call) &&
+           atomic_load(&s_call_mic_muted);
+}
+bool muse_voice_call_toggle_mic_mute(void)
+{
+    if (!muse_voice_in_call() || atomic_load(&s_ptt_call)) {
+        atomic_store(&s_call_mic_muted, false);
+        return false;
+    }
+    bool muted = !atomic_load(&s_call_mic_muted);
+    atomic_store(&s_call_mic_muted, muted);
+    ESP_LOGI(TAG, "call mic %s", muted ? "muted" : "unmuted");
+    return muted;
+}
 bool muse_voice_ptt_enabled(void)
 {
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER && CONFIG_MUSE_REALTIME_VOICE
@@ -2180,7 +2197,9 @@ static void call_input(call_ui_t *c)
                 muse_voice_call_interrupt();   /* cancel server-side too, not just local mute */
                 muse_audio_speaker_clear(NULL, 0);
                 muse_state_set_level(0);
-                muse_state_set_caption("Listening...");
+                muse_state_set_caption(atomic_load(&s_call_mic_muted)
+                                           ? "Mic muted - tap Mic muted to unmute"
+                                           : "Listening...");
                 call_view(MUSE_VOICE_VIEW_LISTENING);
                 call_reply_flush();   /* keep what was said, for wheel paging */
                 ESP_LOGI(TAG, "wheel press: reply interrupted, call stays up");
@@ -2316,11 +2335,13 @@ static void run_call(bool ptt, size_t waking_chunks)
     unsigned empty_during_speech = 0, write_errors = 0;
 #endif
     atomic_store(&s_ptt_call, ptt);
+    atomic_store(&s_call_mic_muted, false);   /* every call starts unmuted */
     call_view(MUSE_VOICE_VIEW_CONNECTING);
     muse_input_clear_call_pending(s_press_mark);
     if (atomic_load(&s_shutdown) || c.input_epoch != muse_input_call_epoch()) {
         atomic_store(&s_call_view, MUSE_VOICE_VIEW_NONE);
         atomic_store(&s_ptt_call, false);
+        atomic_store(&s_call_mic_muted, false);
         if (!atomic_load(&s_shutdown)) go_idle("Input lost, press again");
         return;
     }
@@ -2430,7 +2451,11 @@ static void run_call(bool ptt, size_t waking_chunks)
             c.server_hold = status.hold;
             if (c.server_hold || (c.release_until && esp_timer_get_time() >= c.release_until)) finish_release(&c);
         }
-        bool mic = captured && !c.hung_up && !c.server_hold && c.input_epoch == muse_input_call_epoch();
+        /* Mic mute: send nothing at all, so loud surroundings cannot hold
+         * the server's endpointing open. Reply playout below is untouched,
+         * and the wheel press still push-interrupts while unmuted. */
+        bool mic_muted = !ptt && atomic_load(&s_call_mic_muted);
+        bool mic = captured && !mic_muted && !c.hung_up && !c.server_hold && c.input_epoch == muse_input_call_epoch();
         if (ptt) mic = mic && capture_window && (c.held || c.release_until) && press == c.press && status.capture;
         else mic = mic && c.live &&
 #if CONFIG_MUSE_VOICE_SOFTWARE_AEC
@@ -2452,7 +2477,7 @@ static void run_call(bool ptt, size_t waking_chunks)
         /* AEC sends its cleaned frames below, so `mic` is false in this mode.
          * Audio the call may not take (a server hold, say) reaches AEC as
          * silence, so none of it is sent in a later frame. */
-        bool aec_mic = aec && captured && c.live && !c.hung_up && !c.server_hold &&
+        bool aec_mic = aec && captured && !mic_muted && c.live && !c.hung_up && !c.server_hold &&
                        c.input_epoch == muse_input_call_epoch();
         muse_mic_ring_set(mic || aec_mic);   /* AEC's open mic captures for Muse too: the ring */
 #else
@@ -2625,6 +2650,7 @@ static void run_call(bool ptt, size_t waking_chunks)
     if (!atomic_load(&s_shutdown)) go_idle(ended && text[0] ? text : ptt ? "" : "Call ended");
     atomic_store(&s_call_view, MUSE_VOICE_VIEW_NONE);
     atomic_store(&s_ptt_call, false);
+    atomic_store(&s_call_mic_muted, false);   /* next call starts unmuted */
 }
 #endif
 
