@@ -487,8 +487,9 @@ static void restart(void)
 
 static void set_asleep(bool asleep, const char *why)
 {
-    if (asleep && NOTE_TOGGLED()) {
-        return;   /* never hide a recording note */
+    if (asleep && NOTE_TOGGLED() && !strcmp(why, "auto-sleep")) {
+        return;   /* auto-sleep never hides a recording note; the user's own
+                   * turn-off below ends it cleanly (Stop & send) instead */
     }
     if (asleep != muse_state_asleep()) {
         ESP_LOGI(TAG, "%s (%s)", asleep ? "sleeping" : "waking", why);
@@ -1028,19 +1029,15 @@ static void watcher_buttons(unsigned ev)
     } else if (action == MUSE_WHEEL_SLEEP) {
         muse_review_close();
 #if CONFIG_MUSE_REALTIME_VOICE
-        if (muse_voice_in_call()) {
-            /* Wheel click in a live call interrupts Muse's speech; it never
-             * ends the call (Phase 2 -- ending is the Call pill only). The
-             * voice task takes the DOWN as the interrupt; the UP is ignored
-             * in a hands-free call. */
-            muse_state_poke();
-            post(MUSE_PTT_DOWN, false);
-            post(MUSE_PTT_UP, false);
-            return;
-        }
-        if (atomic_load(&s_call_pending)) {
-            muse_state_poke();
-            post(MUSE_PTT_END_CALL, false);   /* a call still starting: cancel it */
+        if (muse_voice_in_call() || atomic_load(&s_call_pending)
+            || muse_voice_notes_recording()) {
+            /* Wheel click is Jeffrey's turn-off: closing the screen ends
+             * the live/pending call (or stops & sends the note) cleanly,
+             * mic stops, idle face on wake. set_asleep posts END_CALL.
+             * Push-to-interrupt is the wheel HOLD, unchanged; the old
+             * click-to-interrupt left the call running behind a lit
+             * screen when he meant to turn the gadget off. */
+            set_asleep(true, "wheel click");
             return;
         }
 #endif
