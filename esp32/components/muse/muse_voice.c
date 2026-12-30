@@ -2655,7 +2655,8 @@ static void run_call(bool ptt, size_t waking_chunks)
         call_view(view);
         muse_state_set_level(view == MUSE_VOICE_VIEW_SPEAKING ? (n ? muse_audio_level(out, n) : 0) :
                              view == MUSE_VOICE_VIEW_LISTENING ? mic_level : 0);
-        if (ptt && status.overflow) muse_state_set_caption("Mic buffer full, release and retry");
+        /* No "Mic buffer full" caption: overflow now drops chunks and keeps
+         * capturing (muse_voice_call.cpp); repeating the warning was the bug. */
         else if (ptt && status.reply_lost) muse_state_set_caption("Reply missed, hold to try again");
         if (c.hung_up && now > c.give_up) break;
     }

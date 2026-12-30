@@ -76,8 +76,8 @@
 
 static const char *TAG = "muse_call";
 
-#define CALL_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 6)      /* 6 s of held audio while a PTT call connects */
-#define HANDS_FREE_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 2) /* 2 s of mic backlog in a hands-free call */
+#define CALL_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 20)     /* 20 s of held audio while a PTT call connects (PSRAM; speed over battery) */
+#define HANDS_FREE_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 4) /* 4 s of mic backlog in a hands-free call */
 #define DEFER_SAMPLES (MUSE_VC_MIC_RATE * 5)          /* 5 s of reply waiting for its turn or a release */
 #define PTT_TAIL_MS 1000                              /* quiet after held audio that's still the turn */
 
@@ -1747,11 +1747,19 @@ extern "C" bool muse_voice_call_audio(const int16_t *pcm, size_t frames)
     }
     if (v_ptt) {
         uint32_t st;
-        if (!v_talking || v_overflow || (status_mine(&st) && (st & (ST_HOLD | ST_ENDED)))) {
-            return false;   /* only held audio goes up; after a gap, none of the rest of the hold */
+        if (!v_talking || (status_mine(&st) && (st & (ST_HOLD | ST_ENDED)))) {
+            return false;   /* only held audio goes up */
         }
         if (xStreamBufferSpacesAvailable(s_in) < bytes) {
-            v_overflow = true;
+            /* Session behind (slow connect/Wi-Fi): drop this chunk and keep
+             * capturing instead of latching overflow, which killed the rest
+             * of the hold and repeated "Mic buffer full" every loop. The
+             * 20 s PSRAM buffer makes this rare; a brief gap beats a dead
+             * turn. Log once per press. */
+            if (!v_overflow) {
+                v_overflow = true;   /* warned flag; capture continues below */
+                ESP_LOGW(TAG, "mic buffer full: dropping chunks until the session drains");
+            }
             return false;
         }
     } else if (xStreamBufferBytesAvailable(s_in) + bytes > HANDS_FREE_IN_BYTES ||
@@ -1859,7 +1867,7 @@ extern "C" void muse_voice_call_ptt_status(muse_voice_call_ptt_status_t *out)
     out->talking = v_talking;
     out->hold = st & ST_HOLD;
     out->heard = st & ST_HEARD;
-    out->capture = v_talking && !out->hold && !v_overflow;
+    out->capture = v_talking && !out->hold;
     out->sending = (st & ST_SENDING) || v_talking;
     out->reply_open = st & ST_REPLY_OPEN;
     out->reply_audio = st & ST_REPLY_AUDIO;
