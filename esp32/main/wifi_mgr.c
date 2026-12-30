@@ -34,6 +34,9 @@
 #include "freertos/timers.h"
 
 #include "link_events.h"
+#if CONFIG_MUSE_ENABLED
+#include "muse_clock.h"
+#endif
 
 static const char *TAG = "link.wifi";
 
@@ -611,6 +614,9 @@ static void event_handler(void *arg, esp_event_base_t base,
             }
         }
         s_retry = 0;
+#if CONFIG_MUSE_ENABLED
+        muse_clock_sync_wifi();   /* wall clock over SNTP: CLASS works after reboot, no phone needed */
+#endif
         s_keep_connected = true;
         s_reconnect_backoff_ms = RECONNECT_BACKOFF_MIN_MS;  // reset on success
         xEventGroupSetBits(s_events, BIT_CONNECTED | BIT_GOT_IP);
