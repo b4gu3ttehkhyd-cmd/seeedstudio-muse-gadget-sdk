@@ -7173,6 +7173,20 @@ void app_run(void) {
             }
         }
 
+        static int hb_tick;
+        if (++hb_tick % 6 != 0) { tunnel_netif_get_stats(&prev_tun);
+#if CONFIG_HOMEHUB_BLE_PERSISTENT
+            ble_basic_notify_status();
+#endif
+            stack_monitor_record(&stack);
+#if CONFIG_MUSE_ENABLED
+            muse_heartbeat_pause();
+#else
+            if (s_heartbeat_wake) (void)xSemaphoreTake(s_heartbeat_wake, pdMS_TO_TICKS(5000));
+            else vTaskDelay(pdMS_TO_TICKS(5000));
+#endif
+            mg_face_tick();
+            continue; }
         size_t free_int = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
         size_t largest_int = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
         size_t min_int = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);

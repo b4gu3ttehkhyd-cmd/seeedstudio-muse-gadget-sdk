@@ -60,9 +60,9 @@ bool muse_review_active(void);
  * (heard or typed) under the same turn identity. Caps are per entry: a
  * longer reply is cut for history (the latest-reply page keeps 32 KiB).
  */
-#define MUSE_HISTORY_TURNS 12
-#define MUSE_HISTORY_USER_CAP 384
-#define MUSE_HISTORY_REPLY_CAP 1024
+#define MUSE_HISTORY_TURNS 50
+#define MUSE_HISTORY_USER_CAP 512
+#define MUSE_HISTORY_REPLY_CAP 2048
 #define MUSE_NOTES_MAX 16
 #define MUSE_NOTE_CAP 512
 void muse_history_add_user(uint32_t turn, const char *text);

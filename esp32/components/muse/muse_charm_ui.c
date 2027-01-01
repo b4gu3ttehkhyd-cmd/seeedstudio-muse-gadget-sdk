@@ -148,9 +148,9 @@ static char s_last_batt[24];
 static char s_last_rev[24];
 
 #if CONFIG_MUSE_TOFU_AVATAR
-/* Decoded-frame cache: idle/talk ping-pong between a few frames, so an
- * LRU of 4 in PSRAM avoids re-decoding RLE on every frame change. */
-#define TOFU_CACHE_SLOTS 4
+/* Decoded-frame cache: idle/talk/shy/kiss cycle many frames, so an
+ * LRU of 12 in PSRAM (~1.7MB, speed over RAM) avoids re-decoding RLE. */
+#define TOFU_CACHE_SLOTS 12
 static uint8_t *s_tofu_cache[TOFU_CACHE_SLOTS];
 static int s_tofu_cache_id[TOFU_CACHE_SLOTS] = {-1, -1, -1, -1};
 static uint8_t s_tofu_cache_age[TOFU_CACHE_SLOTS];
@@ -211,11 +211,12 @@ static void set_tofu_frame(tofu_frame_id_t id)
             const uint8_t *e = &pal[(uint32_t)idx * 3u];
             uint8_t lo = e[0], hi = e[1], al = e[2];
             if (out_px + count > px_count) count = px_count - out_px;
-            for (uint32_t k = 0; k < count; k++) {
-                uint32_t p = out_px++;
-                rgb_out[p * 2u + 0u] = lo;
-                rgb_out[p * 2u + 1u] = hi;
-                a_out[p] = al;
+            {
+                uint16_t px = (uint16_t)lo | ((uint16_t)hi << 8);
+                uint16_t *rgb16 = (uint16_t *)(rgb_out + out_px * 2u);
+                for (uint32_t k = 0; k < count; k++) rgb16[k] = px;
+                memset(a_out + out_px, al, count);
+                out_px += count;
             }
         } else {
             uint32_t count = (uint32_t)ctrl + 1u;

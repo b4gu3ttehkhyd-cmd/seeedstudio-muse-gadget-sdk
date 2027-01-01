@@ -2060,7 +2060,7 @@ static const muse_board_t s_board = {
     .aux_button = "wheel",
     /* Hold to talk, click to sleep/wake, turn to review the latest reply. */
     .talk_hint = { LV_ALIGN_CENTER, 100, -143 },    /* 55 degrees above 3 o'clock */
-    .frame_ms = 40,
+    .frame_ms = 33,
     .init = init,
     .display_start = display_start,
     .display_lock = display_lock,

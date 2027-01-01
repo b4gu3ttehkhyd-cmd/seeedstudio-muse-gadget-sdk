@@ -118,7 +118,7 @@ static const char *TAG = "muse_chat_session";
 #define DICT_CHUNK_BYTES 8192              /* ~170 ms at 24 kHz */
 #define SCRATCH (64 * 1024)                /* inbound frames reassemble up to this */
 #define NDJSON_LINE_MAX (16 * 1024)               /* one NDJSON line / the chat ack */
-#define SUB_LINE_MAX (256 * 1024)          /* an event line grows its buffer up to this */
+#define SUB_LINE_MAX (512 * 1024)          /* an event line grows its buffer up to this */
 #define CHAT_PART (16 * 1024)              /* one body chunk of a long typed message */
 #if CONFIG_MUSE_HATCH_COMPACT_BUFFERS       /* 2 MB of PSRAM: see its Kconfig help */
 #define MP3_BUF (128 * 1024)
@@ -377,8 +377,8 @@ EXT_RAM_BSS_ATTR static pending_t s_pending;
 /* Main-chat rows already shown on the Charm, so a row repeated after a
  * reconnect (or a device reply's row arriving after its turn) never
  * plays twice. RAM only: live chat is fetched over Wi-Fi, not stored. */
-static char s_live_seen[32][80];
-static uint32_t s_live_seen_turn[32];   /* the Chat-page turn a row landed in, 0 if none */
+static char s_live_seen[128][80];
+static uint32_t s_live_seen_turn[128];   /* the Chat-page turn a row landed in, 0 if none */
 static int s_live_seen_next;
 static uint32_t s_live_user_turn;  /* main-chat user row awaiting its reply, for the Chat page */
 static uint32_t s_live_history_turn;   /* turn held live rows already show under on the Chat page */
@@ -463,7 +463,7 @@ static void live_remember(const char *id, uint32_t turn = 0)
     }
     strlcpy(s_live_seen[s_live_seen_next], id, sizeof(s_live_seen[0]));
     s_live_seen_turn[s_live_seen_next] = turn;
-    s_live_seen_next = (s_live_seen_next + 1) % 32;
+    s_live_seen_next = (s_live_seen_next + 1) % 128;
 }
 #endif
 static muse_options_t *s_option_send, *s_option_save;
@@ -656,6 +656,28 @@ static bool ws_send_binary(esp_tls_t *tls, const uint8_t *payload, size_t len)
         off += n;
     }
     return true;
+}
+
+/* Word-at-a-time mask + one TLS write. Payload must have 14 writable
+ * bytes in front of it and is scratch afterwards (c.ws sites). */
+static bool ws_send_binary_inplace(esp_tls_t *tls, uint8_t *payload, size_t len)
+{
+    uint8_t hdr[14]; size_t hl; hdr[0]=0x82;
+    if (len<126){hdr[1]=0x80|len;hl=2;}
+    else if(len<=65535){hdr[1]=0x80|126;hdr[2]=len>>8;hdr[3]=len&0xff;hl=4;}
+    else{hdr[1]=0x80|127;for(int i=0;i<8;i++)hdr[2+i]=(uint64_t)len>>(56-8*i);hl=10;}
+    uint32_t key=esp_random(); memcpy(hdr+hl,&key,4); hl+=4;
+    const uint8_t *mk=reinterpret_cast<const uint8_t*>(&key);
+    size_t i=0;
+    for(;i<len&&((uintptr_t)(payload+i)&3);i++) payload[i]^=mk[i&3];
+    uint8_t wm[4]; for(int k=0;k<4;k++) wm[k]=mk[(i+k)&3];
+    uint32_t word; memcpy(&word,wm,4);
+    uint8_t *words=(uint8_t*)__builtin_assume_aligned(payload+i,4);
+    size_t nw=(len-i)/4;
+    for(size_t k=0;k<nw;k++){uint32_t w;memcpy(&w,words+4*k,4);w^=word;memcpy(words+4*k,&w,4);}
+    i+=4*nw; for(;i<len;i++) payload[i]^=mk[i&3];
+    uint8_t *frame=payload-hl; memcpy(frame,hdr,hl);
+    return write_all(tls,frame,hl+len);
 }
 
 static bool ws_send_ping(esp_tls_t *tls, int64_t by = 0)
@@ -861,7 +883,7 @@ static bool noise_handshake(conn_t *c)
 {
     ByteSpan out(c->ws, ClientSession::kMaxOutboundWebSocketPayloadSize);
     auto m1 = c->session->WriteHandshakeMessage1(out);
-    if (!m1.ok() || !ws_send_binary(c->tls, c->ws, m1.size())) {
+    if (!m1.ok() || !ws_send_binary_inplace(c->tls, c->ws, m1.size())) {
         ESP_LOGE(TAG, "handshake msg1 failed");
         return false;
     }
@@ -879,7 +901,7 @@ static bool noise_handshake(conn_t *c)
     }
     /* The owner's msg3 payload is an empty protobuf; the bearer header authenticated us. */
     auto m3 = c->session->WriteHandshakeMessage3(ConstByteSpan(), out);
-    if (!m3.ok() || !ws_send_binary(c->tls, c->ws, m3.size())) {
+    if (!m3.ok() || !ws_send_binary_inplace(c->tls, c->ws, m3.size())) {
         ESP_LOGE(TAG, "handshake msg3 failed");
         return false;
     }
@@ -986,7 +1008,7 @@ static bool flush_outbound(conn_t *c)
             ESP_LOGE(TAG, "send prepare failed: %s", r.status().str());
             return false;
         }
-        if (!ws_send_binary(c->tls, c->ws, r.size())) {
+        if (!ws_send_binary_inplace(c->tls, c->ws, r.size())) {
             ESP_LOGE(TAG, "send failed (%u bytes)", (unsigned)r.size());
             return false;
         }
@@ -1132,7 +1154,7 @@ static void disconnect(const char *why)
         s_conn.crypto->~PsaCryptoBackend();
         heap_caps_free(s_conn.crypto);
     }
-    uint8_t *bufs[] = { s_conn.ws, s_conn.rx, s_conn.tf, s_conn.sr, s_conn.svc, s_conn.env };
+    uint8_t *bufs[] = { s_conn.ws ? s_conn.ws - 14 : nullptr, s_conn.rx, s_conn.tf, s_conn.sr, s_conn.svc, s_conn.env };
     for (uint8_t *b : bufs) {
         heap_caps_free(b);
     }
@@ -1337,7 +1359,8 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
     c.crypto = mem ? new (mem) PsaCryptoBackend() : nullptr;
     mem = c.crypto ? psram_alloc(sizeof(ClientSession)) : nullptr;
     c.session = mem ? new (mem) ClientSession(*c.crypto) : nullptr;
-    c.ws = static_cast<uint8_t *>(psram_alloc(ClientSession::kMaxOutboundWebSocketPayloadSize));
+    { uint8_t *ws_mem = static_cast<uint8_t *>(psram_alloc(ClientSession::kMaxOutboundWebSocketPayloadSize + 14));
+      c.ws = ws_mem ? ws_mem + 14 : nullptr; } /* WS header headroom */
     c.rx = static_cast<uint8_t *>(psram_alloc(SCRATCH));
     c.tf = static_cast<uint8_t *>(psram_alloc(SCRATCH));
     c.sr = static_cast<uint8_t *>(psram_alloc(SCRATCH));
@@ -1367,6 +1390,7 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
         strlcpy(err, "Socket error", err_cap);
         return false;
     }
+    { int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)); }
     lwip_fcntl(fd, F_SETFL, lwip_fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
     c.next_id = 1;
     c.last_rx_us = c.last_ping_us = c.last_use_us = now_us();
@@ -1441,7 +1465,7 @@ static void history_fetch_now(void)
     if (s_history_last_us && t - s_history_last_us < throttle) return;   /* throttle; also breaks a fetch/reconnect loop */
     s_history_want = false;
     s_history_last_us = t;
-    if (!open_stream(K_HISTORY, "GET", "/chat/history?limit=8", nullptr, "application/json", nullptr, true)) {
+    if (!open_stream(K_HISTORY, "GET", "/chat/history?limit=100", nullptr, "application/json", nullptr, true)) {
         ESP_LOGW(TAG, "chat history fetch could not open");
     }
 }
@@ -3134,7 +3158,7 @@ static void on_message(const char *event, cJSON *payload, cJSON *line)
 static void on_chat_ack(stream_t *s)
 {
     s->line[s->len] = '\0';
-    cJSON *root = cJSON_Parse(s->line);
+    cJSON *root = cJSON_ParseWithLength(s->line, s->len);
     cJSON *result = cJSON_GetObjectItem(root, "result");
     cJSON *obj = cJSON_IsObject(result) ? result : root;
     const char *keys[] = { "message_id", "reply_to_message_id" };
@@ -3611,7 +3635,7 @@ static bool stream_end(stream_t *s, bool ok)
         break;
     case K_RECORD: {
         s->line[s->len] = '\0';
-        cJSON *root = ok && !s->overflow ? cJSON_Parse(s->line) : nullptr;
+        cJSON *root = ok && !s->overflow ? cJSON_ParseWithLength(s->line, s->len) : nullptr;
         const char *keys[] = { "message_id", "user_message_id", "id" };
         for (const char *k : keys) {
             const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(root, k));
@@ -3640,7 +3664,7 @@ static bool stream_end(stream_t *s, bool ok)
 #endif
     case K_OPTION_STATE: {
         s->line[s->len] = '\0';
-        cJSON *response = cJSON_Parse(s->line);
+        cJSON *response = cJSON_ParseWithLength(s->line, s->len);
         bool saved = ok && !s->overflow && muse_options_state_response(s_option_save, response);
         muse_options_result(s_option_save->generation, MUSE_OPTIONS_SELECTED, saved,
                             saved ? "" : "Answer sent. Check selection in the Muse app.");

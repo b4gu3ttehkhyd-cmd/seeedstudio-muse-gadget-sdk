@@ -118,8 +118,8 @@ static void (*s_link_up_hook)(void);   // wifi_mgr_on_link_up()
 // none writes back a copy read before another's change.
 static SemaphoreHandle_t s_sta_cfg_mutex;
 #define MAX_INITIAL_RETRY        3
-#define RECONNECT_BACKOFF_MIN_MS 1000
-#define RECONNECT_BACKOFF_MAX_MS 60000
+#define RECONNECT_BACKOFF_MIN_MS 500
+#define RECONNECT_BACKOFF_MAX_MS 5000 /* speed: never wait 60s in a call */
 
 static wifi_scan_entry_t s_cache[MAX_CACHED_SCANS];
 static int s_cache_count = 0;

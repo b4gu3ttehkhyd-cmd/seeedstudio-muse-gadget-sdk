@@ -4108,7 +4108,7 @@ static void volume_watch(void)
 }
 
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
-/* Wi-Fi ping for the Charm face: one ICMP echo to the gateway every 8 s.
+/* Wi-Fi ping for the Charm face: one ICMP echo to the gateway every 30 s, skipped in call.
  * Gateway latency isolates the local Wi-Fi link (weak signal, pocket
  * router, modem sleep) from Muse/server slowness. -2 unknown, -1 timeout. */
 static atomic_int s_wifi_ping_ms = -2;
@@ -4140,7 +4140,7 @@ static int wifi_ping_poll(bool connected)
         return -2;
     }
     int64_t now = esp_timer_get_time();
-    if (!atomic_load(&s_wifi_ping_busy) && now - s_wifi_ping_last_us >= 8000000) {
+    if (!atomic_load(&s_wifi_ping_busy) && now - s_wifi_ping_last_us >= 30000000 && !muse_voice_in_call()) {
         esp_netif_t *netif = esp_netif_get_default_netif();
         esp_netif_ip_info_t info;
         if (netif && esp_netif_get_ip_info(netif, &info) == ESP_OK && info.gw.addr) {
@@ -4158,8 +4158,11 @@ static int wifi_ping_poll(bool connected)
             esp_ping_handle_t ping;
             atomic_store(&s_wifi_ping_busy, true);
             s_wifi_ping_last_us = now;
-            if (esp_ping_new_session(&config, &cbs, &ping) != ESP_OK ||
-                esp_ping_start(ping) != ESP_OK) {
+            if (esp_ping_new_session(&config, &cbs, &ping) != ESP_OK) {
+                atomic_store(&s_wifi_ping_busy, false);
+                atomic_store(&s_wifi_ping_ms, -1);
+            } else if (esp_ping_start(ping) != ESP_OK) {
+                esp_ping_delete_session(ping);
                 atomic_store(&s_wifi_ping_busy, false);
                 atomic_store(&s_wifi_ping_ms, -1);
             }

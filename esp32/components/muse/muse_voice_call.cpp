@@ -78,10 +78,10 @@ static const char *TAG = "muse_call";
 
 #define CALL_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 20)     /* 20 s of held audio while a PTT call connects (PSRAM; speed over battery) */
 #define HANDS_FREE_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 4) /* 4 s of mic backlog in a hands-free call */
-#define DEFER_SAMPLES (MUSE_VC_MIC_RATE * 5)          /* 5 s of reply waiting for its turn or a release */
+#define DEFER_SAMPLES (MUSE_VC_MIC_RATE * 10)         /* 10 s jitter/defer: bad Wi-Fi bursts must not drop a sentence */
 #define PTT_TAIL_MS 1000                              /* quiet after held audio that's still the turn */
 
-#define CALL_OUT_BYTES (MUSE_VC_MIC_RATE * 2 * 4)     /* 4 s of reply */
+#define CALL_OUT_BYTES (MUSE_VC_MIC_RATE * 2 * 8)     /* 8 s reply jitter buffer (PSRAM) */
 #define DEC_BYTES (MUSE_VC_LINE_MAX / 4 * 3)          /* one line's audio at 24 kHz */
 #define OUT_SAMPLES (DEC_BYTES / 3 + 2)               /* ... at 16 kHz */
 /* Room for everything one inbound frame can complete: its own body plus a line
@@ -1033,8 +1033,11 @@ static void play(const muse_vc_event_t &ev, int64_t now)
         }
         return;
     }
-    if (xStreamBufferSpacesAvailable(s_out) < bytes) {
-        s_dropped_audio++;
+    if (s_defer.len || xStreamBufferSpacesAvailable(s_out) < bytes) {
+        /* Wi-Fi stall then burst: hold in jitter ring, drain in poll,
+         * never drop a sentence just because playback is behind. */
+        if (!ring_push(&s_defer, s_pcm, (size_t)n)) s_dropped_audio++;
+        else { s_last_pcm_us = now; s_frames_out++; }
         return;
     }
     s_last_pcm_us = now;
@@ -1488,6 +1491,15 @@ bool muse_voice_call_poll(void)
             return false;
         }
     }
+    if (!s_ptt && s_defer.len && taking_audio()) {
+        while (s_defer.len) {
+            const int16_t *dp; size_t dn = ring_peek(&s_defer, &dp);
+            size_t room = xStreamBufferSpacesAvailable(s_out) / sizeof(int16_t);
+            dn = dn < room ? dn : room;
+            if (!dn) break;
+            out_write(dp, dn); ring_pop(&s_defer, dn);
+        }
+    }
     if (s_ptt) {
         if (s_stop_drain_until && now >= s_stop_drain_until) defer_clear();
         defer_flush();
@@ -1519,7 +1531,7 @@ bool muse_voice_call_rx_full(void)
          * (turn_started, a release) comes the same way. */
         return ptt_playable() && (DEFER_SAMPLES - s_defer.len) * sizeof(int16_t) < OUT_ROOM;
     }
-    return xStreamBufferSpacesAvailable(s_out) < OUT_ROOM;
+    return xStreamBufferSpacesAvailable(s_out) < OUT_ROOM && (DEFER_SAMPLES - s_defer.len) * sizeof(int16_t) < OUT_ROOM;
 }
 
 void muse_voice_call_head(int64_t id, int status, const char *date, size_t date_len)
