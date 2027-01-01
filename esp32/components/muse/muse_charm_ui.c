@@ -148,9 +148,9 @@ static char s_last_batt[24];
 static char s_last_rev[24];
 
 #if CONFIG_MUSE_TOFU_AVATAR
-/* Decoded-frame cache: idle/talk/shy/kiss cycle many frames, so an
- * LRU of 12 in PSRAM (~1.7MB, speed over RAM) avoids re-decoding RLE. */
-#define TOFU_CACHE_SLOTS 12
+/* Decoded-frame cache: keep 4 slots. 12 slots (~1.7MB PSRAM) starved
+ * TLS/LVGL and panic-looped on device (2027-01-02); speed must fit RAM. */
+#define TOFU_CACHE_SLOTS 4
 static uint8_t *s_tofu_cache[TOFU_CACHE_SLOTS];
 static int s_tofu_cache_id[TOFU_CACHE_SLOTS] = {-1, -1, -1, -1};
 static uint8_t s_tofu_cache_age[TOFU_CACHE_SLOTS];
@@ -172,9 +172,8 @@ static uint8_t *tofu_cache_slot(int id, bool *hit)
     if (!s_tofu_cache[victim]) {
         size_t cap = (size_t)TOFU_SPRITE_MAX_W * (size_t)TOFU_SPRITE_MAX_H * 3u;
 #ifdef ESP_PLATFORM
+        /* PSRAM only: never spill a ~140KB sprite into internal heap. */
         s_tofu_cache[victim] = (uint8_t *)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!s_tofu_cache[victim])
-            s_tofu_cache[victim] = (uint8_t *)heap_caps_malloc(cap, MALLOC_CAP_8BIT);
 #else
         s_tofu_cache[victim] = (uint8_t *)malloc(cap);
 #endif

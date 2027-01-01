@@ -118,7 +118,7 @@ static const char *TAG = "muse_chat_session";
 #define DICT_CHUNK_BYTES 8192              /* ~170 ms at 24 kHz */
 #define SCRATCH (64 * 1024)                /* inbound frames reassemble up to this */
 #define NDJSON_LINE_MAX (16 * 1024)               /* one NDJSON line / the chat ack */
-#define SUB_LINE_MAX (512 * 1024)          /* an event line grows its buffer up to this */
+#define SUB_LINE_MAX (256 * 1024)          /* an event line grows its buffer up to this */
 #define CHAT_PART (16 * 1024)              /* one body chunk of a long typed message */
 #if CONFIG_MUSE_HATCH_COMPACT_BUFFERS       /* 2 MB of PSRAM: see its Kconfig help */
 #define MP3_BUF (128 * 1024)
@@ -377,8 +377,8 @@ EXT_RAM_BSS_ATTR static pending_t s_pending;
 /* Main-chat rows already shown on the Charm, so a row repeated after a
  * reconnect (or a device reply's row arriving after its turn) never
  * plays twice. RAM only: live chat is fetched over Wi-Fi, not stored. */
-static char s_live_seen[128][80];
-static uint32_t s_live_seen_turn[128];   /* the Chat-page turn a row landed in, 0 if none */
+EXT_RAM_BSS_ATTR static char s_live_seen[128][80];
+EXT_RAM_BSS_ATTR static uint32_t s_live_seen_turn[128];   /* the Chat-page turn a row landed in, 0 if none */
 static int s_live_seen_next;
 static uint32_t s_live_user_turn;  /* main-chat user row awaiting its reply, for the Chat page */
 static uint32_t s_live_history_turn;   /* turn held live rows already show under on the Chat page */
@@ -519,7 +519,12 @@ static void log_marks(void)
 
 static void *psram_alloc(size_t n)
 {
-    return heap_caps_malloc_prefer(n, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+#if CONFIG_SPIRAM
+    /* PSRAM only: internal fallback starved TLS (29KB free, panic loop). */
+    return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+    return heap_caps_malloc(n, MALLOC_CAP_8BIT);
+#endif
 }
 
 static void *json_alloc(size_t n)
@@ -1465,7 +1470,7 @@ static void history_fetch_now(void)
     if (s_history_last_us && t - s_history_last_us < throttle) return;   /* throttle; also breaks a fetch/reconnect loop */
     s_history_want = false;
     s_history_last_us = t;
-    if (!open_stream(K_HISTORY, "GET", "/chat/history?limit=100", nullptr, "application/json", nullptr, true)) {
+    if (!open_stream(K_HISTORY, "GET", "/chat/history?limit=50", nullptr, "application/json", nullptr, true)) {
         ESP_LOGW(TAG, "chat history fetch could not open");
     }
 }

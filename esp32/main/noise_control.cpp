@@ -1158,8 +1158,11 @@ static bool trusted_wall_clock(void *ctx, uint64_t *now_unix_s) {
 }
 
 static void *handshake_alloc(size_t size) {
-    return heap_caps_malloc_prefer(size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
-                                   MALLOC_CAP_DEFAULT);
+#if CONFIG_SPIRAM
+    return heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+    return heap_caps_malloc(size, MALLOC_CAP_8BIT);
+#endif
 }
 
 static void handshake_free(void *ptr) {
@@ -3660,12 +3663,9 @@ static session_result_t run_session(stack_monitor_t *stack) {
 #else
     ws_buf = static_cast<uint8_t *>(heap_caps_aligned_alloc(
         WS_HEADROOM, ws_buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!ws_buf) ws_buf = static_cast<uint8_t *>(heap_caps_aligned_alloc(
-        WS_HEADROOM, ws_buf_size, MALLOC_CAP_8BIT));
 
     rx_buf = static_cast<uint8_t *>(
         heap_caps_malloc(WS_RX_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!rx_buf) rx_buf = static_cast<uint8_t *>(malloc(WS_RX_BUF_SIZE));
 
     // Crypto/framing scratch. PSRAM-preferred (with a heap fallback) so the
     // buffers don't land in internal SRAM — anything under
@@ -3673,16 +3673,12 @@ static session_result_t run_session(stack_monitor_t *stack) {
     // scarce internal pool that WiFi/TLS/lwIP also need.
     svc_scratch = static_cast<uint8_t *>(
         heap_caps_malloc(OUT_SVC_SCRATCH, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!svc_scratch) svc_scratch = static_cast<uint8_t *>(malloc(OUT_SVC_SCRATCH));
     env_scratch = static_cast<uint8_t *>(
         heap_caps_malloc(OUT_ENV_SCRATCH, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!env_scratch) env_scratch = static_cast<uint8_t *>(malloc(OUT_ENV_SCRATCH));
     tf_scratch = static_cast<uint8_t *>(
         heap_caps_malloc(SVC_FRAME_SCRATCH, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!tf_scratch) tf_scratch = static_cast<uint8_t *>(malloc(SVC_FRAME_SCRATCH));
     sr_scratch = static_cast<uint8_t *>(
         heap_caps_malloc(SVC_FRAME_SCRATCH, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!sr_scratch) sr_scratch = static_cast<uint8_t *>(malloc(SVC_FRAME_SCRATCH));
 #endif  // INBOUND_IN_PLACE
 
     if (!ws_buf || !rx_buf || !svc_scratch || !env_scratch

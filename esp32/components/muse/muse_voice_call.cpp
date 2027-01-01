@@ -78,10 +78,10 @@ static const char *TAG = "muse_call";
 
 #define CALL_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 20)     /* 20 s of held audio while a PTT call connects (PSRAM; speed over battery) */
 #define HANDS_FREE_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 4) /* 4 s of mic backlog in a hands-free call */
-#define DEFER_SAMPLES (MUSE_VC_MIC_RATE * 10)         /* 10 s jitter/defer: bad Wi-Fi bursts must not drop a sentence */
+#define DEFER_SAMPLES (MUSE_VC_MIC_RATE * 5)         /* 5 s jitter/defer (OOM fix: 10 s starved PSRAM) */
 #define PTT_TAIL_MS 1000                              /* quiet after held audio that's still the turn */
 
-#define CALL_OUT_BYTES (MUSE_VC_MIC_RATE * 2 * 8)     /* 8 s reply jitter buffer (PSRAM) */
+#define CALL_OUT_BYTES (MUSE_VC_MIC_RATE * 2 * 4)     /* 4 s reply jitter buffer (OOM fix) */
 #define DEC_BYTES (MUSE_VC_LINE_MAX / 4 * 3)          /* one line's audio at 24 kHz */
 #define OUT_SAMPLES (DEC_BYTES / 3 + 2)               /* ... at 16 kHz */
 /* Room for everything one inbound frame can complete: its own body plus a line
@@ -248,7 +248,11 @@ static int64_t now_us(void)
 
 static void *big_alloc(size_t n)
 {
-    return heap_caps_malloc_prefer(n, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+#if CONFIG_SPIRAM
+    return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); /* no internal spill */
+#else
+    return heap_caps_malloc(n, MALLOC_CAP_8BIT);
+#endif
 }
 
 /* ---- To the voice task ---- */

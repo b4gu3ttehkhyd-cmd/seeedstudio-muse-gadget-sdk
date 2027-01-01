@@ -208,7 +208,7 @@ static void new_reply_cb(lv_event_t *event)
 }
 
 #if WATCHER_PAGES
-#define HISTORY_BUF_CAP (128 * 1024)
+#define HISTORY_BUF_CAP (64 * 1024)
 #define NOTES_BUF_CAP (9 * 1024)
 
 /* While recording: Pause/Resume and Stop & send side by side. Idle:
