@@ -406,6 +406,12 @@ static wifi_ps_type_t power_ps(void)
     muse_wifi_power_t level = s_power_level;
     bool held = s_awake_holds > 0;
     portEXIT_CRITICAL(&s_power_lock);
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    /* Jeffrey: speed over battery. The radio never modem-sleeps, so live
+     * chat and call replies never wait on a beacon/listen interval. */
+    (void)level; (void)held;
+    return WIFI_PS_NONE;
+#else
     /* Resting, the radio wakes for every tenth beacon (the listen interval
      * wifi_mgr joins with, about 1 s), not every DTIM; replies can wait that
      * long. */
@@ -413,6 +419,7 @@ static wifi_ps_type_t power_ps(void)
            : level == MUSE_WIFI_REST ? WIFI_PS_MAX_MODEM
            : level == MUSE_WIFI_DOZE ? WIFI_PS_MIN_MODEM
                                      : s_power_before;
+#endif
 }
 
 void muse_wifi_power(muse_wifi_power_t level)

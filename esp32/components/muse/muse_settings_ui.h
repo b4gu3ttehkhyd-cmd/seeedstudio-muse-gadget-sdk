@@ -43,6 +43,12 @@ void muse_settings_ui_open(const char *name);
  * replace. */
 const char *muse_settings_ui_last_reset(void);
 void muse_settings_ui_restart(void);
+/* About's "Check for update": weak defaults do nothing; the firmware
+ * (main/muse_glue.c) starts the HTTPS OTA and reports its status here.
+ * gallery_persisted false warns before an update reboots the board. */
+bool muse_settings_ui_update_start(void);
+const char *muse_settings_ui_update_status(void);
+bool muse_settings_ui_gallery_persisted(void);
 /* The page on show, for the bench: "home", "wifi", "sleep" and so on. */
 const char *muse_settings_ui_page_name(void);
 /* Bench: where a named control is (muse_touch.h; LVGL task): the Sound

@@ -103,20 +103,20 @@ class SpkDsp(unittest.TestCase):
         return (bytes([ver, on]) + pad + struct.pack('<4f', hpf, thr, ratio, makeup) + extra).hex()
 
     def test_nvs_blob_versioning(self):
-        good = self.blob(1, 0, 500, -24, 3, 12)
+        good = self.blob(2, 0, 500, -24, 3, 12)
         cases = [good,
-                 self.blob(2, 1, 500, -24, 3, 12),                 # another version: the defaults
+                 self.blob(1, 1, 500, -24, 3, 12),                 # another version: the defaults
                  self.blob(0, 1, 500, -24, 3, 12),
-                 self.blob(1, 2, 500, -24, 3, 12),                 # on out of range
-                 self.blob(1, 1, 40, -24, 3, 12),                  # a value out of range
-                 self.blob(1, 1, 500, -24, 3, 31),
-                 self.blob(1, 1, float('nan'), -24, 3, 12),
-                 self.blob(1, 1, 500, -24, 3, 12, extra=b'\0'),    # too long
+                 self.blob(2, 2, 500, -24, 3, 12),                 # on out of range
+                 self.blob(2, 1, 40, -24, 3, 12),                  # a value out of range
+                 self.blob(2, 1, 500, -24, 3, 31),
+                 self.blob(2, 1, float('nan'), -24, 3, 12),
+                 self.blob(2, 1, 500, -24, 3, 12, extra=b'\0'),    # too long
                  good[:-2],                                        # too short
-                 self.blob(1, 1, 0, -60, 20, 0)]                   # the corners
+                 self.blob(2, 1, 0, -60, 20, 0)]                   # the corners
         out = [l.split() for l in self.run_h('blob', 'pack', *cases).split('\n') if l]
         # the stored blob's layout, byte for byte
-        self.assertEqual(out[0], ['pack', self.blob(1, 0, 500, -30, 4, 12.5)])
+        self.assertEqual(out[0], ['pack', self.blob(2, 0, 500, -30, 4, 12.5)])
         rows = out[1:]
         self.assertEqual(rows[0], ['unpack', '1', '500.00', '-24.00', '3.00', '12.00', 'on=0'])
         for r in rows[1:9]:

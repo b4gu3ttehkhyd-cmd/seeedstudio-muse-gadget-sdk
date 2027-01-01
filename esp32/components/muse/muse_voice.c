@@ -43,6 +43,9 @@
 #endif
 #include "muse_settings.h"
 #include "muse_motion.h"
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+#include "muse_review.h"   /* realtime replies kept for wheel paging; notes/history */
+#endif
 #include "muse_state.h"
 #include "muse_wakeword_glue.h"
 #include "muse_wifi.h"
@@ -246,7 +249,13 @@ const char *muse_voice_where(uint32_t *ms)
     return at;
 }
 
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+#define MAX_SECS 600   /* Notes/voice record until Jeffrey stops; 10 min safety cap only */
+#else
 #define MAX_SECS 15
+#endif
+#define REC_KEEP_SECS 15   /* PSRAM staging/fallback kept whole; longer notes stream live */
+#define REC_KEEP_FRAMES (MUSE_AUDIO_RATE * REC_KEEP_SECS)
 #define TAIL_FRAMES (MUSE_AUDIO_RATE * 12 / 100)   /* capture lag + poll interval, stops before the release click */
 /* A press's capture for a musegadgets client
  * goes on ~200 ms after the release (button_up), then its last frame, then
@@ -313,6 +322,7 @@ _Static_assert(PRE_CHUNKS * MUSE_AUDIO_CHUNK * 1000 / MUSE_AUDIO_RATE >= HOLD_MS
 #define REPLY_COMPLETE_HOLD_MS 300              /* a finished reply's full ring stays up this long */
 #define REPLY_COMPLETE_POLL_MS 10
 #define REPLY_AUDIO_GAP_US 200000   /* tolerate brief decoder/network gaps and the speaker's DMA tail */
+#define REPLY_STALL_US (120LL * 1000000) /* no event/audio this long: never sit on thinking forever */
 
 static QueueHandle_t s_queue;
 static uint32_t s_press_input_epoch;
@@ -360,10 +370,12 @@ static inline bool hands_free_off(void)
 static volatile bool s_monitor;
 static volatile float s_monitor_db = -100.0f;
 static volatile bool s_chirp;
+static volatile bool s_ding;
 static volatile bool s_loopback;
 static volatile bool s_mp3test;
 static atomic_int s_call_view;
 static atomic_bool s_ptt_call;
+static atomic_bool s_call_mic_muted;   /* in-call mic mute; reset each call */
 static atomic_bool s_shutdown;
 static atomic_bool s_reply_waiting;
 static atomic_bool s_wifi_turn;   /* the voice task runs a turn over Wi-Fi (muse_voice_wifi_busy) */
@@ -389,9 +401,32 @@ bool muse_voice_reply_holds_panel(void)
     return false;
 }
 bool muse_voice_ptt_call(void) { return muse_voice_in_call() && atomic_load(&s_ptt_call); }
+bool muse_voice_call_mic_muted(void)
+{
+    return muse_voice_in_call() && !atomic_load(&s_ptt_call) &&
+           atomic_load(&s_call_mic_muted);
+}
+bool muse_voice_call_toggle_mic_mute(void)
+{
+    if (!muse_voice_in_call() || atomic_load(&s_ptt_call)) {
+        atomic_store(&s_call_mic_muted, false);
+        return false;
+    }
+    bool muted = !atomic_load(&s_call_mic_muted);
+    atomic_store(&s_call_mic_muted, muted);
+    ESP_LOGI(TAG, "call mic %s", muted ? "muted" : "unmuted");
+    return muted;
+}
 bool muse_voice_ptt_enabled(void)
 {
-#if (CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY || CONFIG_MUSE_BOARD_SENSECAP_WATCHER) && CONFIG_MUSE_REALTIME_VOICE
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER && CONFIG_MUSE_REALTIME_VOICE
+    /* Watcher: holding the wheel is push-to-talk in a live call, so the
+     * reply is spoken. A voice note's reply is text only (start_tts paces
+     * it silently; no TTS is plugged in), so routing the wheel hold to a
+     * note made replies inaudible apart from the notify ding -- whatever
+     * the Voice notes switch was left at. */
+    return true;
+#elif CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
     return !muse_settings_voice_notes();
 #else
     return false;
@@ -427,7 +462,7 @@ const char *muse_voice_call_label(void)
     case MUSE_VOICE_VIEW_THINKING:   /* never a text label for a turn's state */
     case MUSE_VOICE_VIEW_WORKING:    /* Muse still on it (#278): the face shows it */
     case MUSE_VOICE_VIEW_SPEAKING: return "";
-    case MUSE_VOICE_VIEW_ENDING: return "Ending call";
+    case MUSE_VOICE_VIEW_ENDING: return "";   /* PTT never shows as a call ending */
     default: return NULL;
     }
 }
@@ -483,6 +518,23 @@ static bool s_live = true;
 static bool s_fail_caption;   /* the idle caption is a failed turn's */
 static bool s_fail_away;      /* and Muse has been out of reach since */
 static bool s_tried;     /* it went to Muse */
+static bool s_rec_partial; /* streamed past the kept buffer: never resend the tail as a whole note */
+static atomic_bool s_notes_mode;  /* Notes record: stream chunks, quiet until Stop */
+static atomic_bool s_notes_paused;  /* paused: chunks discarded, timer frozen, note stays open */
+void muse_voice_notes_record(bool on)
+{
+    atomic_store(&s_notes_mode, on);
+    if (!on) atomic_store(&s_notes_paused, false);
+}
+bool muse_voice_notes_recording(void) { return atomic_load(&s_notes_mode); }
+void muse_voice_notes_pause(bool paused)
+{
+    if (atomic_load(&s_notes_mode)) atomic_store(&s_notes_paused, paused);
+}
+bool muse_voice_notes_paused(void)
+{
+    return atomic_load(&s_notes_mode) && atomic_load(&s_notes_paused);
+}
 
 typedef struct {
     int16_t *pcm;
@@ -490,6 +542,7 @@ typedef struct {
     int64_t at_us;   /* when it was recorded */
     int tries;
     unsigned owner;  /* s_notes_owner when its recording began */
+    bool record;     /* a Notes record: marked, quiet, no spoken reply */
 } held_note_t;
 
 static int s_held_count;
@@ -598,6 +651,20 @@ static void note_press(const muse_input_event_t *ev)
     s_press_at_us = ev->at_us ? ev->at_us : esp_timer_get_time();
 }
 
+/* A Call-button START_CALL that arrived while a reply/note was playing:
+ * got_event() used to drain and drop it, so Call did nothing until the
+ * screen slept and woke. Stash it; the voice loop runs it next. */
+static _Atomic(char *) s_gallery_photo;
+void muse_voice_send_photo(char *jpeg_base64)
+{
+    char *old = atomic_exchange(&s_gallery_photo, jpeg_base64);
+    free(old);
+    muse_state_set_asleep(false); /* a tap is a wake: never sit queued in rest */
+    muse_state_nudge();
+}
+static muse_input_event_t s_stashed_start_call;
+static bool s_stashed_start_call_valid;
+
 static bool got_event(muse_ptt_t type)
 {
     muse_input_event_t ev;
@@ -625,6 +692,11 @@ static bool got_event(muse_ptt_t type)
         }
         if (ev_synthetic(&ev) && ev.type == MUSE_PTT_DOWN) {
             muse_wakeword_turn_ended();   /* a hands-free press dropped: its capture closes */
+        }
+        if (ev.type == MUSE_PTT_START_CALL) {
+            s_stashed_start_call = ev;   /* Call during a reply: run it after, never drop it */
+            s_stashed_start_call_valid = true;
+            continue;
         }
         muse_input_clear_call_pending(ev.mark);   /* a press dropped here starts nothing */
     }
@@ -787,7 +859,7 @@ static bool hold_gate(bool buzz)
 
 /* Level stats of a recording, gathered chunk by chunk for the log. */
 typedef struct {
-    double acc;
+    uint64_t acc;
     size_t frames;
     int peak, clipped;
     float floor_db;
@@ -814,17 +886,17 @@ static void keep(rec_stats_t *st, const int16_t *pcm, size_t n)
 {
     size_t half = n / 2;
     for (size_t h = 0, i = 0; h < 2; h++) {
-        double before = st->acc;
+        uint64_t before = st->acc;
         size_t end = h ? n : half;
         for (; i < end; i++) {
             int v = abs(pcm[i]);
             st->peak = v > st->peak ? v : st->peak;
             st->clipped += v >= 32000;
-            st->acc += (double)pcm[i] * pcm[i];
+            st->acc += (uint64_t)((int32_t)pcm[i] * pcm[i]);
         }
         size_t len = h ? n - half : half;
         if (len) {
-            mg_loud1s_push(&st->loud, (uint32_t)((st->acc - before) / (double)len));
+            mg_loud1s_push(&st->loud, (uint32_t)((st->acc - before) / len));
         }
     }
     st->frames += n;
@@ -861,9 +933,11 @@ static void feed_live(void)
 }
 
 /* Streams the note being recorded from its start, then the rest as it comes. */
+static bool record_wait(bool *delivered);
 static void go_live(void)
 {
     if (hands_free_off()) return;
+    muse_chat_record_turn(atomic_load(&s_notes_mode));
     muse_hatch_turn_begin();
     s_live = s_tried = true;
     s_sent = 0;
@@ -880,6 +954,17 @@ static void take(rec_stats_t *st, const int16_t *pcm)
             muse_hatch_turn_audio(pcm, MUSE_AUDIO_CHUNK);
         }
         return;
+    }
+    if (s_rec_n + MUSE_AUDIO_CHUNK > REC_KEEP_FRAMES) {
+        feed_live();
+        if (s_live && s_sent == s_rec_n) {
+            s_rec_n = s_sent = 0;   /* all streamed: reuse the staging buffer (optimize: no giant PSRAM note) */
+            s_rec_partial = true;
+        } else {
+            s_rec_partial = true;
+            if (s_live && s_sent == s_rec_n) muse_hatch_turn_audio(pcm, MUSE_AUDIO_CHUNK);
+            return;   /* offline/behind: kept copy truncates, recording itself continues */
+        }
     }
     memcpy(s_rec + s_rec_n, pcm, MUSE_AUDIO_CHUNK * sizeof(int16_t));
     s_rec_n += MUSE_AUDIO_CHUNK;
@@ -900,6 +985,12 @@ static void take_pre(rec_stats_t *st, size_t chunks)
 /* record(): a read failed before the release (or the toggled note's stop
  * press): a press that came out short then is a mic error, never a tap (#311). */
 static bool s_capture_failed;
+/* The last record()'s loudest 1 s (dBFS, -100 if unmeasured): the
+ * silent-hold gate in voice_task. Speech at arm's length reads
+ * -30..-15; a quiet room under -52. */
+static float s_record_loud_db = -100.0f;
+static bool s_record_measured;   /* false: no loudness ring, the gate must not fire */
+#define SILENT_HOLD_DB (-52.0f)
 
 /*
  * Records speech until release (the next press for a toggled note) or
@@ -937,7 +1028,14 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
     s_button_recording = !seeded;
 #endif
     s_rec_n = s_sent = 0;
+    s_rec_partial = false;
+    atomic_store(&s_notes_paused, false);   /* every record starts unpaused */
     s_live = s_tried = false;
+    /* Notes record streams chunks to Muse as they are captured, like a
+     * voice note, but the request body stays open until Stop: Muse holds
+     * the audio and cannot transcribe or reply before then. Only the
+     * 15 s staging buffer is kept on-device, so length is no longer
+     * bounded by PSRAM (MAX_SECS safety cap only). */
     if (!s_rec || (muse_hatch_ready() && !s_held_count)) {
         go_live();
     }
@@ -949,8 +1047,9 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
         muse_state_set_caption("%s", photo);
     } else
 #endif
-    muse_state_set_caption(s_live ? "" : "Recording...");   /* no "Listening" text: the ring says it */
+    muse_state_set_caption(atomic_load(&s_notes_mode) ? "Recording note - tap Stop" : s_live ? "" : "Recording...");   /* no "Listening" text: the ring says it */
     bool heard = false, ok = true;
+    char heard_text[512] = "";
     bool gave_up = false;   /* Muse failed this note: it's kept, and goes later */
     char text[96];
     rec_stats_t st = { 0 };
@@ -991,11 +1090,30 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
     bool released = false;
     size_t at_release = 0;
     size_t stop_at = MAX_FRAMES;
+    unsigned paused_ticks = 0;
     while (n + MUSE_AUDIO_CHUNK <= stop_at && !hands_free_off()) {
         if (muse_audio_read(s_chunk, MUSE_AUDIO_CHUNK) != ESP_OK) {
             s_capture_failed = !released;
             break;
         }
+        if (atomic_load(&s_notes_mode) && atomic_load(&s_notes_paused) && !released) {
+            /* Paused lecture record: discard this chunk entirely (not
+             * captured, not streamed), freeze the timer at n, keep the
+             * same note/stream open. Stop and screen-close/call-end
+             * still end it here and send the whole record at once. */
+            muse_state_set_level(0);
+            if (++paused_ticks % 25 == 1) {
+                muse_state_set_caption("Paused %.1fs - tap Resume", (double)n / MUSE_AUDIO_RATE);
+            }
+            if (got_event(NOTE_TOGGLE && !seeded ? MUSE_PTT_DOWN : MUSE_PTT_UP)
+                || got_event(MUSE_PTT_END_CALL)) {
+                released = true;
+                at_release = n;
+                break;
+            }
+            continue;
+        }
+        paused_ticks = 0;
         muse_state_set_level(muse_audio_level(s_chunk, MUSE_AUDIO_CHUNK));
         muse_wakeword_on_audio(s_chunk, MUSE_AUDIO_CHUNK);   /* live endpointing feed */
 #if MUSE_LOW_MEM
@@ -1011,8 +1129,9 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
          * kept note goes later, or without one the failure is the caption. */
         muse_hatch_ev_t ev;
         while (s_live && (ev = muse_hatch_turn_event(text, sizeof(text))) != MUSE_HATCH_EV_NONE) {
-            if (ev == MUSE_HATCH_EV_HEARD && text[0]) {
+            if (ev == MUSE_HATCH_EV_HEARD && text[0] && !atomic_load(&s_notes_mode)) {
                 heard = true;
+                strlcpy(heard_text, text, sizeof(heard_text));
                 muse_state_set_caption("%s", text);
             } else if (ev == MUSE_HATCH_EV_ERROR) {
                 ESP_LOGW(TAG, "muse: %s", text);
@@ -1032,7 +1151,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
             ESP_LOGI(TAG, "Muse in reach: streaming the note so far");
             go_live();
         }
-        muse_state_set_progress((float)n / MAX_FRAMES);
+        if (tick) muse_state_set_progress((float)(n % (MUSE_AUDIO_RATE * 60)) / (MUSE_AUDIO_RATE * 60));
         if (!heard && ok && tick) {
 #if CONFIG_MUSE_PHOTO_NOTES
             if ((photo = muse_photo_note_label())) {
@@ -1040,7 +1159,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
             } else
 #endif
             /* The format is the caption's own text, for its translation (muse_lang.c). */
-            muse_state_set_caption(s_live ? " %.1fs" : "Recording %.1fs", (double)n / MUSE_AUDIO_RATE);
+            muse_state_set_caption(atomic_load(&s_notes_mode) ? "Recording note %.1fs" : s_live ? " %.1fs" : "Recording %.1fs", (double)n / MUSE_AUDIO_RATE);
         }
         /*
          * Capture runs 60-80 ms behind real time and people let go on their
@@ -1048,7 +1167,10 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
          */
         /* A wake word note ends at its synthetic release (endpointing or
          * disable) in toggle builds too: no second press is coming. */
-        if (!released && got_event(NOTE_TOGGLE && !seeded ? MUSE_PTT_DOWN : MUSE_PTT_UP)) {
+        if (!released && (got_event(NOTE_TOGGLE && !seeded ? MUSE_PTT_DOWN : MUSE_PTT_UP)
+                          || got_event(MUSE_PTT_END_CALL))) {
+            /* Stop, or the call/screen-close ending it: either way the
+             * recording stops here and the whole note goes at once. */
             released = true;
             at_release = n;
             stop_at = n + TAIL_FRAMES < MAX_FRAMES ? n + TAIL_FRAMES : MAX_FRAMES;
@@ -1067,6 +1189,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
         *held = 0;
         return false;
     }
+    atomic_store(&s_notes_paused, false);   /* Stop/screen-close/call-end reset pause too */
     take_pre(&st, s_pre_fill);   /* a low-memory board's pre-roll not yet sent (a read failed) */
     muse_mic_ring_set(false);
     muse_state_set_level(0);
@@ -1076,6 +1199,9 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
     if (seeded && !released) {
         muse_wakeword_turn_ended();   /* the cap or a failure ended it, not the glue */
     }
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+    if (heard_text[0] && !atomic_load(&s_notes_mode)) muse_notes_add(heard_text);   /* Notes: added after Stop, in hatch_reply */
+#endif
     *held = (released ? at_release : n) - pre;
 
     char tail[160];
@@ -1085,9 +1211,11 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
         tl += snprintf(tail + tl, sizeof(tail) - tl, " %.0f", st.tail_db[i % 25]);
     }
     ESP_LOGI(TAG, "end levels:%s", tail);
-    float rms_db = st.frames ? 10.0f * log10f((float)(st.acc / st.frames / (32768.0 * 32768.0)) + 1e-10f) : -100.0f;
+    float rms_db = st.frames ? 10.0f * log10f((float)((double)st.acc / st.frames / (32768.0 * 32768.0)) + 1e-10f) : -100.0f;
     char loud[28] = "";
     float loud_db;
+    s_record_measured = mg_loud1s_db(&st.loud, &loud_db);
+    s_record_loud_db = s_record_measured ? loud_db : -100.0f;
     if (mg_loud1s_db(&st.loud, &loud_db)) {
         snprintf(loud, sizeof(loud), ", loud1s %.1f dBFS", (double)loud_db);   /* the loudest 1 s window */
     }
@@ -1104,13 +1232,17 @@ static void go_idle(const char *caption);
  * true if interrupted by a new press. *delivered: the VM has the note.
  * opening: the caption until there's a transcript or reply.
  */
-static bool hatch_reply(bool *delivered, const char *opening)
+static bool hatch_reply_ex(bool *delivered, const char *opening, bool silent_display)
 {
     muse_wakeword_set_playback(true);   /* never trigger on Muse's own voice */
     atomic_store(&s_reply_waiting, false);
     muse_state_set_progress(0);   /* the recording's progress must not carry into the reply (#334) */
-    muse_state_set_mode(MUSE_MODE_THINKING);
-    muse_state_set_caption("%s", opening);
+    /* Main-chat text typed on the phone is displayed, not spoken: calm
+     * idle face and no ding, never the thinking/talking animation. The
+     * paced silent frames below only pace the caption at reading speed. */
+    muse_state_set_mode(silent_display ? MUSE_MODE_IDLE : MUSE_MODE_THINKING);
+    muse_state_set_level(0);
+    muse_state_set_caption("%s", silent_display ? "" : opening);
     static int16_t buf[MUSE_AUDIO_CHUNK];
     static const int16_t silence[MUSE_AUDIO_CHUNK];
     char text[96];
@@ -1123,29 +1255,34 @@ static bool hatch_reply(bool *delivered, const char *opening)
     float progress = 0;
     int64_t t0 = esp_timer_get_time();
     int64_t last_audio_us = t0;
+    int64_t last_progress_us = t0;
     *delivered = false;
     for (;;) {
         muse_state_poke();   /* an active turn is activity: no auto-sleep mid-reply (#286) */
         muse_hatch_ev_t ev;
         while ((ev = muse_hatch_turn_event(text, sizeof(text))) != MUSE_HATCH_EV_NONE) {
+            last_progress_us = esp_timer_get_time();
             switch (ev) {
             case MUSE_HATCH_EV_HEARD:
                 if (!speaking && !replied) {
                     muse_state_set_caption("\"%s\"", text);
                 }
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+                if (atomic_load(&s_notes_mode) && text[0]) muse_notes_add(text);
+#endif
                 break;
             case MUSE_HATCH_EV_SENT:
                 *delivered = true;
-                if (!speaking && !replied) {
+                if (!silent_display && !speaking && !replied) {
                     muse_state_set_caption("Note sent, waiting for Muse");
                 }
                 break;
             case MUSE_HATCH_EV_REPLY:
 #if CONFIG_MUSE_REPLY_NOTIFY
-                if (!replied) {
+                if (!silent_display && !replied) {
                     /* In place of a vibration motor: flash the screen and,
                      * with the speaker on and the volume up, ping. */
-                    muse_state_flash();
+                    if (muse_state_asleep()) muse_state_flash();   /* awake: caption+ding are enough, no screen flash */
                     if (muse_settings_speaker_on() && muse_settings_volume() > 0) {
                         muse_audio_notify();
                     }
@@ -1175,41 +1312,45 @@ static bool hatch_reply(bool *delivered, const char *opening)
                 break;
             }
         }
-        if (got_event(MUSE_PTT_DOWN)) {
+        bool pressed = got_event(MUSE_PTT_DOWN);
+        if (pressed || s_stashed_start_call_valid) {
             ESP_LOGI(TAG, "reply interrupted");
             atomic_store(&s_reply_waiting, false);
             muse_hatch_turn_cancel();
             muse_state_set_progress(0);
             muse_state_set_level(0);
             muse_wakeword_set_playback(false);
-            return true;
+            return pressed;   /* a stashed Call runs in the voice loop, not as a press */
         }
         size_t n = muse_hatch_turn_read(buf, MUSE_AUDIO_CHUNK, speaking || done ? 0 : 20);
         if (n) {
             atomic_store(&s_reply_waiting, false);
             if (!speaking) {
                 speaking = true;
-                muse_state_set_mode(MUSE_MODE_SPEAKING);
-                ESP_LOGI(TAG, "reply audio after %.2fs", (esp_timer_get_time() - t0) / 1e6);
+                if (!silent_display) {
+                    muse_state_set_mode(MUSE_MODE_SPEAKING);
+                    ESP_LOGI(TAG, "reply audio after %.2fs", (esp_timer_get_time() - t0) / 1e6);
+                }
             }
-            muse_state_set_level(muse_audio_level(buf, n));
-            muse_audio_write(buf, n);
+            muse_state_set_level(silent_display ? 0 : muse_audio_level(buf, n));
+            if (!silent_display) muse_audio_write(buf, n);
             last_audio_us = esp_timer_get_time();
+            last_progress_us = last_audio_us;
             played += n;
         } else if (done) {
             atomic_store(&s_reply_waiting, true);
-            muse_state_set_progress(!incomplete[0] && played ? 1 : 0);
+            muse_state_set_progress(!silent_display && !incomplete[0] && played ? 1 : 0);
             ESP_LOGI(TAG, "reply progress: %s", incomplete[0] ? "incomplete" : "complete");
             break;
         } else if (speaking) {
             /* Between messages: keep the speaker fed so it doesn't replay stale DMA. */
             muse_state_set_level(0);
-            muse_audio_write(silence, MUSE_AUDIO_CHUNK);
+            if (!silent_display) muse_audio_write(silence, MUSE_AUDIO_CHUNK);
             if (esp_timer_get_time() - last_audio_us >= REPLY_AUDIO_GAP_US) {
                 atomic_store(&s_reply_waiting, true);
             }
         }
-        if (speaking) {
+        if (speaking && !silent_display) {
             /* The reply's progress ring (#334). */
             int message;
             float next = muse_turn_progress(played, &message);
@@ -1230,12 +1371,24 @@ static bool hatch_reply(bool *delivered, const char *opening)
                          message, percent, (double)played / MUSE_AUDIO_RATE);
             }
         }
+        if (!done && esp_timer_get_time() - last_progress_us >= REPLY_STALL_US) {
+            ESP_LOGW(TAG, "reply stalled: no event/audio for %llds", (long long)(REPLY_STALL_US / 1000000));
+            atomic_store(&s_reply_waiting, false);
+            muse_hatch_turn_cancel();
+            muse_state_set_progress(0);
+            muse_state_set_level(0);
+            muse_wakeword_set_playback(false);
+            go_idle("No reply - try again");
+            s_fail_caption = true;
+            s_fail_away = false;
+            return false;
+        }
         /* The page being said, or before the speech the reply's opening page. */
         if ((speaking || replied) && muse_hatch_turn_caption(played, page, sizeof(page))) {
             muse_state_set_caption("%s", page);
         }
     }
-    if (played) {
+    if (played && !silent_display) {
         muse_audio_write_end();   /* the speech chain's last 2 ms (a board with one; muse_audio.h) */
     }
     muse_state_set_level(0);
@@ -1269,6 +1422,11 @@ static bool hatch_reply(bool *delivered, const char *opening)
     }
     atomic_store(&s_reply_waiting, false);
     return false;
+}
+
+static bool hatch_reply(bool *delivered, const char *opening)
+{
+    return hatch_reply_ex(delivered, opening, false);
 }
 
 /*
@@ -1605,6 +1763,7 @@ static void hold_rec(bool tried)
         .at_us = esp_timer_get_time(),
         .tries = tried,
         .owner = s_rec_owner,
+        .record = atomic_load(&s_notes_mode),
     };
     s_rec = NULL;
     if (tried) {
@@ -1707,6 +1866,8 @@ static bool send_held(bool asleep)
     ESP_LOGI(TAG, "sending a saved note%s: %.1fs, from %llds ago, try %d", asleep ? " (asleep)" : "",
              (double)h->frames / MUSE_AUDIO_RATE, (long long)((esp_timer_get_time() - h->at_us) / 1000000),
              h->tries + 1);
+    atomic_store(&s_notes_mode, h->record);
+    muse_chat_record_turn(h->record);
     muse_hatch_turn_begin();
     size_t sent = 0;
     feed_t fed = feed_rest(h->pcm, h->frames, &sent, true, false, h->owner);
@@ -1741,7 +1902,9 @@ static bool send_held(bool asleep)
         return false;
     }
     bool delivered;
-    return hatch_reply(&delivered, "Saved note sent");
+    bool interrupted = h->record ? record_wait(&delivered) : hatch_reply(&delivered, "Saved note sent");
+    atomic_store(&s_notes_mode, false);
+    return interrupted;
 }
 #else
 /*
@@ -1764,6 +1927,8 @@ static bool send_held(bool quiet)
         muse_state_set_mode(MUSE_MODE_THINKING);
         muse_state_set_caption("Sending saved note");
     }
+    atomic_store(&s_notes_mode, h->record);
+    muse_chat_record_turn(h->record);
     muse_hatch_turn_begin();
     size_t sent = 0;
     feed_t fed = feed_rest(h->pcm, h->frames, &sent, true, false, h->owner);
@@ -1771,7 +1936,7 @@ static bool send_held(bool quiet)
     if (fed == FED && quiet) {
         delivered = wait_landed() != MUSE_HATCH_EV_NONE;
     } else if (fed == FED) {
-        interrupted = hatch_reply(&delivered, "Sending voice note");
+        interrupted = h->record ? record_wait(&delivered) : hatch_reply(&delivered, "Sending voice note");
     }
     if (fed != FED || quiet) {
         muse_hatch_turn_cancel();   /* asleep, the reply is left for the app */
@@ -1853,9 +2018,53 @@ static bool held_due(void)
  * or if it can't go now it's saved to send later. Returns true if a press
  * interrupted the reply.
  */
-static bool finish_note(void)
+/* A Notes record after Stop: wait quietly for the marked transcript
+ * to land. No reply is played, captioned as conversation, or waited
+ * on; the transcript (HEARD) goes to Notes without the chat prefix. */
+static bool record_wait(bool *delivered)
+{
+    *delivered = false;
+    muse_state_set_mode(MUSE_MODE_THINKING);
+    muse_state_set_caption("Saving record...");
+    char text[96];
+    int64_t give_up = esp_timer_get_time() + 140000000LL;   /* past the session's 100s marker fallback */
+    while (esp_timer_get_time() < give_up) {
+        muse_state_poke();
+        muse_hatch_ev_t ev;
+        while ((ev = muse_hatch_turn_event(text, sizeof(text))) != MUSE_HATCH_EV_NONE) {
+            if (ev == MUSE_HATCH_EV_HEARD) {
+                /* transcript already saved to Notes by the session */
+            } else if (ev == MUSE_HATCH_EV_SENT) {
+                *delivered = true;
+            } else if (ev == MUSE_HATCH_EV_DONE) {
+                *delivered = true;
+                muse_hatch_turn_cancel();
+                go_idle("Record saved");
+                return false;
+            } else if (ev == MUSE_HATCH_EV_ERROR) {
+                ESP_LOGW(TAG, "record: %s", text);
+                go_idle(text);
+                return false;
+            }
+            /* REPLY events are ignored: a record is not conversation. */
+        }
+        if (got_event(MUSE_PTT_DOWN)) {
+            muse_hatch_turn_cancel();
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    muse_hatch_turn_cancel();
+    go_idle("Record sent");
+    *delivered = true;
+    return false;
+}
+
+static bool finish_note_inner(void)
 {
     bool delivered;
+    /* Stop pressed: closing the streamed request is what lets Muse
+     * transcribe and reply; nothing was processed before this. */
 #if CONFIG_MUSE_PHOTO_NOTES
     if (s_live) {
         muse_photo_note_wait();   /* the press's photo goes up with the note's end */
@@ -1880,7 +2089,8 @@ static bool finish_note(void)
             }
         }
         if (fed) {
-            interrupted = hatch_reply(&delivered, "Sending voice note");
+            interrupted = atomic_load(&s_notes_mode) ? record_wait(&delivered)
+                                                     : hatch_reply(&delivered, "Sending voice note");
         }
         if (delivered || interrupted || hands_free_off()) {
             drop_rec();   /* a hands-free note whose listening was turned off is never kept */
@@ -1895,13 +2105,22 @@ static bool finish_note(void)
             return false;
         }
 #endif
+        if (s_rec_partial) { drop_rec(); go_idle("Note too long to save"); return interrupted; }
         hold_rec(s_tried);
         return interrupted;
     }
 #endif
     muse_hatch_turn_end();   /* before the chirp, which takes ~90 ms */
     muse_audio_chirp(0);
-    return hatch_reply(&delivered, "Sending voice note");
+    return atomic_load(&s_notes_mode) ? record_wait(&delivered)
+                                      : hatch_reply(&delivered, "Sending voice note");
+}
+
+static bool finish_note(void)
+{
+    bool interrupted = finish_note_inner();
+    atomic_store(&s_notes_mode, false);   /* hatch_reply already saved the transcript */
+    return interrupted;
 }
 
 /*
@@ -1932,7 +2151,7 @@ static bool can_record(void)
         s_next_send_us = 0;   /* the saved ones go first, right after */
     }
     s_rec_owner = atomic_load(&s_notes_owner);   /* the owner this recording is for */
-    s_rec = heap_caps_malloc(MAX_FRAMES * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_rec = heap_caps_malloc(REC_KEEP_FRAMES * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_rec) {
         ESP_LOGE(TAG, "no memory to keep a note");
     }
@@ -1959,9 +2178,28 @@ typedef struct {
     int64_t give_up, release_until;
     size_t release_frames;
     muse_vc_gate_t gate;
+    /* Watcher hands-free interrupt (wheel press while speaking): the current
+     * reply is muted/discarded and the mic reopens; the call stays up. A new
+     * reply unmutes (see run_call's REPLY_START), as does Muse hearing the
+     * user. speaking_until keeps the speaking pose through brief audio gaps
+     * and background work, instead of flapping to thinking/working. */
+    bool reply_muted, heard_since_mute;
+    int64_t mute_at_us, speaking_until;
+    /* Silent-hold gate (PTT): chunks under SILENT_HOLD_DB go up as
+     * silence, with a hangover so word tails aren't clipped, so a hold
+     * with no speech gives Muse's VAD nothing to answer. */
+    int64_t gate_until;
+    bool press_speech;
+    /* Watcher PTT is one turn, not a call: after release it ends itself
+     * once the reply has drained (or nothing was heard). */
+    bool ptt_released;
+    int64_t ptt_released_at, ptt_done_since;
 } call_ui_t;
 
 static void call_view(muse_voice_view_t view);
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+static void call_reply_flush(void);
+#endif
 
 static void finish_release(call_ui_t *c)
 {
@@ -1986,19 +2224,63 @@ static void call_input(call_ui_t *c)
             continue;
         }
         if (ev.epoch != c->input_epoch) continue;
+        if (ev.type == MUSE_PTT_START_CALL) {
+            s_stashed_start_call = ev;   /* Call pressed during a PTT session: start hands-free after teardown */
+            s_stashed_start_call_valid = true;
+            continue;
+        }
         if (c->hung_up) continue;
-        if (ev.type == MUSE_PTT_END_CALL || (!c->ptt && ev.type == MUSE_PTT_DOWN)) {
+        if (ev.type == MUSE_PTT_END_CALL) {
+            c->hung_up = true;   /* the Call pill (or blue): the only hang-up */
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        } else if (!c->ptt && ev.type == MUSE_PTT_DOWN) {
+            /* Wheel press in a hands-free call interrupts Muse's speech, it
+             * does not end the call (Phase 2). Mute/discard this reply, drop
+             * the speaker DMA tail, reopen the mic; run_call drains the rest
+             * of the reply silently until a new reply starts. */
+            if (!c->reply_muted) {
+                c->reply_muted = true;
+                c->heard_since_mute = false;
+                c->mute_at_us = esp_timer_get_time();
+                c->speaking_until = 0;
+                muse_vc_gate_flush(&c->gate, c->mute_at_us);
+                muse_voice_call_interrupt();   /* cancel server-side too, not just local mute */
+                muse_audio_speaker_clear(NULL, 0);
+                muse_state_set_level(0);
+                muse_state_set_caption(atomic_load(&s_call_mic_muted)
+                                           ? "Mic muted - tap Mic muted to unmute"
+                                           : "Listening...");
+                call_view(MUSE_VOICE_VIEW_LISTENING);
+                call_reply_flush();   /* keep what was said, for wheel paging */
+                ESP_LOGI(TAG, "wheel press: reply interrupted, call stays up");
+            }
+#endif
+        } else if (!c->ptt && ev.type == MUSE_PTT_DOWN) {
             c->hung_up = true;
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        } else if (c->ptt && ev.type == MUSE_PTT_DOWN && !c->held) {
+            /* One press after the hold turns the PTT turn off. It never
+             * needs the Call button, and it does not start another turn. */
+            finish_release(c);
+            c->hung_up = true;
+            muse_state_set_caption("%s", "");
+            ESP_LOGI(TAG, "wheel press: PTT turn ended");
+#endif
         } else if (c->ptt && ev.type == MUSE_PTT_DOWN) {
             finish_release(c);   /* old press closes before the new one opens */
             ++c->press;
             c->held = true;
+            c->press_speech = false;
+            c->gate_until = 0;
             muse_voice_call_set_talking(true);
             muse_vc_gate_init(&c->gate, false, 0);
             c->awaiting = false;
         } else if (c->ptt && ev.type == MUSE_PTT_UP && c->held) {
             c->held = false;
+            c->ptt_released = true;
+            c->ptt_released_at = esp_timer_get_time();
             muse_state_set_level(0);
+            if (!c->press_speech) muse_state_set_caption("Didn't catch that");
             call_view(c->live ? MUSE_VOICE_VIEW_THINKING : MUSE_VOICE_VIEW_CONNECTING);
             if (c->server_hold) {
                 muse_voice_call_set_talking(false);
@@ -2013,11 +2295,17 @@ static void call_input(call_ui_t *c)
         esp_timer_get_time() >= c->release_until)) finish_release(c);
     if (c->hung_up && !c->give_up) {
         c->held = false;
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        /* A PTT turn is already over for the user: idle face at once and
+         * only a short teardown wait, never a 20 s call hang-up. */
+        c->give_up = esp_timer_get_time() + (c->ptt ? 3000000 : CALL_END_WAIT_US);
+#else
         c->give_up = esp_timer_get_time() + CALL_END_WAIT_US;
+#endif
         muse_voice_call_end();
         muse_state_set_level(0);
-        call_view(MUSE_VOICE_VIEW_ENDING);
-        muse_state_set_caption("Hanging up...");
+        call_view(c->ptt ? MUSE_VOICE_VIEW_READY : MUSE_VOICE_VIEW_ENDING);
+        muse_state_set_caption(c->ptt ? "" : "Hanging up...");   /* PTT: no call wording */
     }
 }
 
@@ -2030,6 +2318,55 @@ static void call_view(muse_voice_view_t view)
     else if (view == MUSE_VOICE_VIEW_READY) mode = MUSE_MODE_IDLE;
     muse_state_set_mode(mode);
 }
+
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+/* A realtime call's reply, kept for wheel paging (Phase 2 slice E). Reply
+ * events carry only the last words (overlapping tails), so they are merged
+ * by their overlap into one text and stored once the reply is over: at the
+ * next heard turn, the next reply, an interrupt, or the call's end. If the
+ * chat session stored the full reply meanwhile (its revision moved), this
+ * copy is dropped -- the full text wins; if the session stores later, its
+ * store replaces this one. Voice task only (run_call). */
+static char s_call_reply[1536];
+static uint32_t s_call_reply_turn, s_call_reply_rev;
+static bool s_call_reply_open;
+static uint32_t s_call_user_turn;   /* heard turn awaiting its reply */
+
+static void call_reply_flush(void)
+{
+    if (!s_call_reply_open) return;
+    s_call_reply_open = false;
+    if (!s_call_reply[0] || !s_call_reply_turn) return;
+    (void)s_call_reply_rev;
+    muse_review_store(s_call_reply_turn, s_call_reply);   /* latest + history, always */
+    s_call_reply[0] = '\0';
+}
+
+static void call_reply_begin(void)
+{
+    call_reply_flush();
+    s_call_reply[0] = '\0';
+    s_call_reply_turn = s_call_user_turn ? s_call_user_turn : muse_review_turn();
+    s_call_user_turn = 0;
+    muse_review_snapshot_t snap;
+    muse_review_snapshot(NULL, 0, &snap);
+    s_call_reply_rev = snap.revision;
+    s_call_reply_open = true;
+}
+
+static void call_reply_add(const char *tail)
+{
+    if (!tail || !tail[0]) return;
+    if (!s_call_reply_open) call_reply_begin();
+    size_t have = strlen(s_call_reply), add = strlen(tail);
+    size_t overlap = have < add ? have : add;
+    while (overlap && memcmp(s_call_reply + have - overlap, tail, overlap)) overlap--;
+    if (!overlap && have && s_call_reply[have - 1] != ' ' && tail[0] != ' ') {
+        strlcat(s_call_reply, " ", sizeof(s_call_reply));
+    }
+    strlcat(s_call_reply, tail + overlap, sizeof(s_call_reply));
+}
+#endif
 
 /* One read/write per pass paces the shared duplex bus. PTT admits the held
  * interval plus a bounded capture-lag tail; never idle pre-roll or a block
@@ -2048,11 +2385,13 @@ static void run_call(bool ptt, size_t waking_chunks)
     unsigned empty_during_speech = 0, write_errors = 0;
 #endif
     atomic_store(&s_ptt_call, ptt);
+    atomic_store(&s_call_mic_muted, false);   /* every call starts unmuted */
     call_view(MUSE_VOICE_VIEW_CONNECTING);
     muse_input_clear_call_pending(s_press_mark);
     if (atomic_load(&s_shutdown) || c.input_epoch != muse_input_call_epoch()) {
         atomic_store(&s_call_view, MUSE_VOICE_VIEW_NONE);
         atomic_store(&s_ptt_call, false);
+        atomic_store(&s_call_mic_muted, false);
         if (!atomic_load(&s_shutdown)) go_idle("Input lost, press again");
         return;
     }
@@ -2063,7 +2402,7 @@ static void run_call(bool ptt, size_t waking_chunks)
 #if CONFIG_MUSE_VOICE_SOFTWARE_AEC
     /* Hands-free only (#382): the mic stays open while Muse talks; NULL (no
      * AEC, or it couldn't start): half-duplex, as without it. */
-    muse_aec_t *aec = ptt ? NULL : muse_aec_start();
+    muse_aec_t *aec = (ptt || !muse_settings_voice_barge()) ? NULL : muse_aec_start();   /* off: half-duplex, wheel still interrupts */
 #endif
     if (ptt) {
         muse_voice_call_start_ptt();
@@ -2088,30 +2427,60 @@ static void run_call(bool ptt, size_t waking_chunks)
             case MUSE_VOICE_CALL_EV_READY:
                 c.live = true;
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
-                muse_state_set_caption(ptt ? "Hold wheel to talk" : "Live call - tap to end");
+                muse_state_set_caption(ptt ? "Hold wheel to talk" : "Live call - tap Call to end");
 #else
                 muse_state_set_caption(ptt ? "Hold yellow to talk" : "In a call, press to hang up");
 #endif
                 break;
             case MUSE_VOICE_CALL_EV_HEARD:
                 caption_until = 0;
+                c.speaking_until = 0;   /* the user is talking now: listening, not speaking */
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+                call_reply_flush();   /* the last reply is over: keep it for the wheel */
+                s_call_user_turn = muse_review_turn();
+                muse_history_add_user(s_call_user_turn, text);
+                if (c.reply_muted) c.heard_since_mute = true;
+#endif
                 muse_state_set_caption("\"%s\"", text);
                 break;
             case MUSE_VOICE_CALL_EV_REPLY_START:
             case MUSE_VOICE_CALL_EV_REPLY:
-                if (!ptt && c.live && !c.hung_up && !c.server_hold) {
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+                if (ev == MUSE_VOICE_CALL_EV_REPLY_START) {
+                    /* A reply starting well after an interrupt (or after Muse
+                     * heard the user) is a new reply: unmute. One starting
+                     * right at the press is the interrupted reply itself, and
+                     * its remainder is neither played nor kept. */
+                    if (c.reply_muted && (c.heard_since_mute ||
+                        now - c.mute_at_us > 1500000)) {
+                        c.reply_muted = false;
+                        c.heard_since_mute = false;
+                    }
+                    if (!c.reply_muted) call_reply_begin();
+                } else if (!c.reply_muted) {
+                    call_reply_add(text);
+                }
+#endif
+                if (!c.reply_muted && !ptt && c.live && !c.hung_up && !c.server_hold) {
                     /* Text can lead the first audible chunk. Give even a
                      * text-only phrase time to appear, independently of AEC. */
                     caption_until = now + 600000;
+                    c.speaking_until = now + 450000;
                     call_view(MUSE_VOICE_VIEW_SPEAKING);
                 }
-                if (ev == MUSE_VOICE_CALL_EV_REPLY) muse_state_set_caption("%s", text);
+                if (ev == MUSE_VOICE_CALL_EV_REPLY && !c.reply_muted) {
+                    muse_state_set_caption("%s", text);
+                }
                 break;
             case MUSE_VOICE_CALL_EV_HOLD:
-                caption_until = 0;
                 c.server_hold = true;
                 finish_release(&c);
-                muse_state_set_caption("One moment...");
+                /* Background work holding the input must not flap the face or
+                 * caption away from speech still playing (Phase 2). */
+                if (now >= c.speaking_until && now >= caption_until) {
+                    caption_until = 0;
+                    muse_state_set_caption("One moment...");
+                }
                 break;
             case MUSE_VOICE_CALL_EV_RESUME:
                 c.server_hold = false;
@@ -2132,19 +2501,33 @@ static void run_call(bool ptt, size_t waking_chunks)
             c.server_hold = status.hold;
             if (c.server_hold || (c.release_until && esp_timer_get_time() >= c.release_until)) finish_release(&c);
         }
-        bool mic = captured && !c.hung_up && !c.server_hold && c.input_epoch == muse_input_call_epoch();
+        /* Mic mute: send nothing at all, so loud surroundings cannot hold
+         * the server's endpointing open. Reply playout below is untouched,
+         * and the wheel press still push-interrupts while unmuted. */
+        bool mic_muted = !ptt && atomic_load(&s_call_mic_muted);
+        bool mic = captured && !mic_muted && !c.hung_up && !c.server_hold && c.input_epoch == muse_input_call_epoch();
         if (ptt) mic = mic && capture_window && (c.held || c.release_until) && press == c.press && status.capture;
         else mic = mic && c.live &&
 #if CONFIG_MUSE_VOICE_SOFTWARE_AEC
                    !aec &&
 #endif
                    muse_vc_gate_mic_open(&c.gate, now);
-        if (mic) mic = muse_voice_call_audio(s_chunk, MUSE_AUDIO_CHUNK);
+        const int16_t *mic_pcm = s_chunk;
+        if (ptt && mic) {
+            if (muse_audio_dbfs(s_chunk, MUSE_AUDIO_CHUNK) >= SILENT_HOLD_DB) {
+                if (!c.press_speech && c.release_until) muse_state_set_caption("Sending...");
+                c.press_speech = true;
+                c.gate_until = now + 300000;   /* hangover: word tails pass */
+            } else if (now >= c.gate_until) {
+                mic_pcm = silence;   /* no speech: Muse hears silence, starts no turn */
+            }
+        }
+        if (mic) mic = muse_voice_call_audio(mic_pcm, MUSE_AUDIO_CHUNK);
 #if CONFIG_MUSE_VOICE_SOFTWARE_AEC
         /* AEC sends its cleaned frames below, so `mic` is false in this mode.
          * Audio the call may not take (a server hold, say) reaches AEC as
          * silence, so none of it is sent in a later frame. */
-        bool aec_mic = aec && captured && c.live && !c.hung_up && !c.server_hold &&
+        bool aec_mic = aec && captured && !mic_muted && c.live && !c.hung_up && !c.server_hold &&
                        c.input_epoch == muse_input_call_epoch();
         muse_mic_ring_set(mic || aec_mic);   /* AEC's open mic captures for Muse too: the ring */
 #else
@@ -2181,6 +2564,10 @@ static void run_call(bool ptt, size_t waking_chunks)
             caption_until = 0;
             muse_vc_gate_flush(&c.gate, now);
         }
+        if (c.reply_muted) n = 0;   /* interrupted: drain the reply silently, mic stays open */
+        if (n && muse_audio_level(out, n) > 0.05f) {
+            c.speaking_until = now + 450000;   /* pose holds through brief gaps/background work */
+        }
         if (n) muse_vc_gate_playout(&c.gate, out, n, now, CALL_SPEAKER_LAG_US);
         esp_err_t written = muse_audio_write(n ? out : silence, n ? n : MUSE_AUDIO_CHUNK);
 #if CONFIG_LV_USE_SNAPSHOT
@@ -2213,20 +2600,54 @@ static void run_call(bool ptt, size_t waking_chunks)
             }
         }
 #endif
-        bool speaking = !muse_vc_gate_mic_open(&c.gate, now) && !(ptt && (c.held || c.release_until));
+        bool speaking = !c.reply_muted &&
+            (!muse_vc_gate_mic_open(&c.gate, now) || now < c.speaking_until) &&
+            !(ptt && (c.held || c.release_until));
         if (ptt && !c.held && !status.sending &&
             ((!status.heard && !status.reply_open) || (status.reply_done && !speaking))) c.awaiting = false;
         if (ptt && (status.heard || status.reply_open) && !status.reply_done) c.awaiting = true;
-        muse_voice_view_t view = c.hung_up ? MUSE_VOICE_VIEW_ENDING :
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        /* PTT auto-ends: no Call/end button needed after the reply. The
+         * short grace lets the speaker tail and any last audio drain;
+         * speaking again cancels it. Silent, lost and unanswered turns
+         * end too instead of leaving a session hanging. */
+        if (ptt && c.ptt_released && !c.held && !c.release_until && !c.hung_up) {
+            int64_t since_release = now - c.ptt_released_at;
+            bool finished = !status.sending && !speaking && !n &&
+                (status.reply_done || status.reply_lost || status.overflow ||
+                 (!c.press_speech && !status.heard && !status.reply_open) ||
+                 (!status.heard && !status.reply_open && since_release > 20000000) ||
+                 since_release > 120000000);
+            if (finished) {
+                if (!c.ptt_done_since) c.ptt_done_since = now;
+                else if (now - c.ptt_done_since > 1200000) {
+                    c.hung_up = true;
+                    c.awaiting = false;
+                    muse_state_set_caption("%s", "");
+                    ESP_LOGI(TAG, "PTT turn auto-ended after reply");
+                }
+            } else {
+                c.ptt_done_since = 0;
+            }
+        }
+#endif
+        /* Speaking first: background work (server hold, working, awaiting)
+         * never flaps the face to thinking while speech is playing or just
+         * paused between phrases (Phase 2). */
+        muse_voice_view_t view = c.hung_up ? (ptt ? MUSE_VOICE_VIEW_READY : MUSE_VOICE_VIEW_ENDING) :
             !c.live ? MUSE_VOICE_VIEW_CONNECTING :
-            c.server_hold ? MUSE_VOICE_VIEW_THINKING :
             ptt && c.held ? (mic ? MUSE_VOICE_VIEW_LISTENING : MUSE_VOICE_VIEW_THINKING) :
-            (speaking || now < caption_until) ? MUSE_VOICE_VIEW_SPEAKING :
+            (speaking || (!c.reply_muted && now < caption_until)) ? MUSE_VOICE_VIEW_SPEAKING :
+            c.server_hold ? MUSE_VOICE_VIEW_THINKING :
             !ptt ? (muse_voice_call_working() ? MUSE_VOICE_VIEW_WORKING : MUSE_VOICE_VIEW_LISTENING) :
             c.release_until || c.awaiting || status.sending ? MUSE_VOICE_VIEW_THINKING :
             status.working ? MUSE_VOICE_VIEW_WORKING : MUSE_VOICE_VIEW_READY;
         if (ptt && view == MUSE_VOICE_VIEW_READY && muse_voice_call_view() != view) {
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+            muse_state_set_caption(c.ptt_released ? "" : "Hold wheel to talk");
+#else
             muse_state_set_caption("Hold yellow to talk");
+#endif
         }
         /* level also animates the mouth; only LISTENING displays the meter.
          * Clear before changing modes so speaker level cannot cross into it. */
@@ -2234,8 +2655,9 @@ static void run_call(bool ptt, size_t waking_chunks)
         call_view(view);
         muse_state_set_level(view == MUSE_VOICE_VIEW_SPEAKING ? (n ? muse_audio_level(out, n) : 0) :
                              view == MUSE_VOICE_VIEW_LISTENING ? mic_level : 0);
-        if (ptt && status.overflow) muse_state_set_caption("Mic buffer full, release and retry");
-        else if (ptt && status.reply_lost) muse_state_set_caption("Reply missed, hold to try again");
+        /* No "Mic buffer full" caption: overflow now drops chunks and keeps
+         * capturing (muse_voice_call.cpp); repeating the warning was the bug. */
+        if (ptt && status.reply_lost) muse_state_set_caption("Reply missed, hold to try again");
         if (c.hung_up && now > c.give_up) break;
     }
 #if CONFIG_LV_USE_SNAPSHOT
@@ -2244,6 +2666,9 @@ static void run_call(bool ptt, size_t waking_chunks)
 #endif
     muse_mic_ring_set(false);
     finish_release(&c);
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    call_reply_flush();   /* the call's last reply stays wheel-pageable */
+#endif
     /* ENDED closes the network, not the speaker queue. Drain its bounded
      * tail without reopening the mic; a new press only interrupts this tail. */
     if (ended && !c.hung_up && !(ptt && c.held)) {
@@ -2273,9 +2698,10 @@ static void run_call(bool ptt, size_t waking_chunks)
 #endif
     muse_state_set_level(0);
     s_monitor_db = -100.0f;
-    if (!atomic_load(&s_shutdown)) go_idle(ended && text[0] ? text : "Call ended");
+    if (!atomic_load(&s_shutdown)) go_idle(ended && text[0] ? text : ptt ? "" : "Call ended");
     atomic_store(&s_call_view, MUSE_VOICE_VIEW_NONE);
     atomic_store(&s_ptt_call, false);
+    atomic_store(&s_call_mic_muted, false);   /* next call starts unmuted */
 }
 #endif
 
@@ -2656,8 +3082,12 @@ static void voice_task(void *arg)
              * does the wake word opt-in. Not muse_wakeword_listening(): it
              * reads false while resting, and briefly after a reply until the
              * wake task applies playback off. */
-            bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_loopback && !client_playing() &&
-                        !muse_wakeword_enabled();
+            /* A held follow-up (PTT check-back / live main chat) wakes the
+             * Charm and is spoken, even if the screen slept after the PTT
+             * turn ended: never rest past it. A press still goes first
+             * (the incoming check below peeks the press queue). */
+            bool rest = asleep && battery && !atomic_load(&s_gallery_photo) && !s_chirp && !s_ding && !s_mp3test && !s_loopback && !client_playing() &&
+                        !muse_wakeword_enabled() && !muse_hatch_incoming_pending();
 #if HOLD_NOTES
             /* A press goes first: send_held() leaves it queued and returns
              * without backing off, so retrying before it's read would spin. */
@@ -2688,6 +3118,42 @@ static void voice_task(void *arg)
                  * Wi-Fi to send saved notes), so the CPU can stay asleep. */
                 muse_state_wait_awake(s_waiting ? HELD_POLL_MS : REST_BACKSTOP_MS);
                 continue;
+            }
+            char *gallery_photo = atomic_exchange(&s_gallery_photo, NULL);
+            if (gallery_photo) {
+                /* Gallery "Send to Tofu": the photo as its own turn, reply
+                 * played/captioned like a voice note's. */
+                muse_wifi_power(MUSE_WIFI_FULL);
+                claim_audio(true);
+                atomic_store(&s_wifi_turn, true);
+                AT("sending gallery photo");
+                /* The photo as its own turn: attaching it to an empty
+                 * voice note died at the note's 0.3 s gate, unsent. */
+#if CONFIG_MUSE_PHOTO_NOTES
+                if (!muse_chat_send_photo_jpeg(gallery_photo, strlen(gallery_photo))) {
+#else
+                free(gallery_photo);
+                if (true) {
+#endif
+                    ESP_LOGW(TAG, "gallery photo couldn't be queued");
+                    go_idle("Photo couldn't be sent");
+                    pre_reset();
+                    continue;
+                }
+                bool delivered;
+                pending_down = hatch_reply(&delivered, "Sending photo to Tofu");
+                pre_reset();
+                if (!pending_down && muse_state_mode(NULL) != MUSE_MODE_IDLE) {
+                    muse_state_make_happy();
+                    go_idle("");
+                }
+                continue;
+            }
+            if (s_ding) {
+                s_ding = false;
+                claim_audio(true);
+                muse_audio_notify();
+                pre_reset();
             }
             if (s_chirp || s_mp3test || s_loopback) {
                 claim_audio(true);
@@ -2736,15 +3202,17 @@ static void voice_task(void *arg)
             }
             /* A press goes first (a waking one too: it may only wake Muse). */
             muse_input_event_t next;
+            bool incoming_silent = muse_hatch_incoming_silent();
             if (xQueuePeek(s_queue, &next, 0) != pdTRUE && muse_hatch_incoming()) {
-                /* Muse took long and has the answer now (#268): light the screen, say it. */
+                /* Muse took long and has the answer now (#268): light the screen, say it.
+                 * Main-chat text typed on the phone is only displayed, calmly. */
                 bool delivered;
                 muse_state_set_asleep(false);
                 muse_wifi_power(MUSE_WIFI_FULL);
                 claim_audio(true);
                 atomic_store(&s_wifi_turn, true);
                 AT("a late reply");
-                pending_down = hatch_reply(&delivered, "Muse has an answer");   /* a late reply: no note to send */
+                pending_down = hatch_reply_ex(&delivered, "Muse has an answer", incoming_silent);
                 pre_reset();
                 if (!pending_down && muse_state_mode(NULL) != MUSE_MODE_IDLE) {
                     muse_state_make_happy();
@@ -2754,7 +3222,10 @@ static void voice_task(void *arg)
             }
             /* The 20 ms read paces this loop. */
             idle_capture(false);
-            if (xQueueReceive(s_queue, &ev, 0) != pdTRUE) {
+            if (s_stashed_start_call_valid) {
+                ev = s_stashed_start_call;
+                s_stashed_start_call_valid = false;
+            } else if (xQueueReceive(s_queue, &ev, 0) != pdTRUE) {
                 continue;
             }
             muse_state_poke();
@@ -2790,7 +3261,7 @@ static void voice_task(void *arg)
             synthetic = ev_synthetic(&ev);
         }
         s_barge_owed = true;   /* this press is being decided: its touch-down's pause is ours to end */
-        bool ptt = muse_voice_ptt_enabled();
+        bool ptt = muse_voice_ptt_enabled() && !atomic_load(&s_notes_mode);   /* Notes record: a note, never a call */
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
         /* The voice transport, picked at the press: the BLE client, the
          * offline queue, or Muse over Wi-Fi. With none the mic never opens. */
@@ -2850,9 +3321,10 @@ static void voice_task(void *arg)
                      * happy bounce, no hint. */
                     muse_state_make_happy();
                     go_idle("");
-#if CONFIG_MUSE_REALTIME_VOICE && !CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY
+#if CONFIG_MUSE_REALTIME_VOICE && !CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && !CONFIG_MUSE_BOARD_SENSECAP_WATCHER
                 /* Other boards retain tap-to-call beside holding for a note,
-                 * for a press still of this input epoch (#311), over Wi-Fi. */
+                 * for a press still of this input epoch (#311), over Wi-Fi.
+                 * Watcher: the Call pill is the only way into a live call. */
                 } else if (wifi_route && s_press_input_epoch == muse_input_call_epoch() &&
                            muse_voice_call_ready()) {
                     muse_wifi_power(MUSE_WIFI_FULL);
@@ -2933,6 +3405,7 @@ static void voice_task(void *arg)
 #endif
         muse_input_clear_call_pending(s_press_mark);
         if (!can_record()) {
+            atomic_store(&s_notes_mode, false);
             pending_down = false;
             if (synthetic) muse_wakeword_turn_ended();
             pre_reset();
@@ -2969,6 +3442,7 @@ static void voice_task(void *arg)
         note_toggled(false);
         pending_down = false;
         if (held < MIN_HELD_FRAMES && !gated) {
+            atomic_store(&s_notes_mode, false);
             /* Only a press that interrupted a reply gets here undecided: it's
              * judged by what it held before its release. */
             muse_hatch_turn_cancel();
@@ -2979,9 +3453,9 @@ static void voice_task(void *arg)
                 go_idle("Microphone error, try again");   /* never a tap (#311) */
                 continue;
             }
-#if CONFIG_MUSE_REALTIME_VOICE && !CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY
+#if CONFIG_MUSE_REALTIME_VOICE && !CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && !CONFIG_MUSE_BOARD_SENSECAP_WATCHER
             /* Other boards retain tap-to-call beside holding for a note, for
-             * a press still of this input epoch (#311). */
+             * a press still of this input epoch (#311). Watcher: Call pill only. */
             if (s_press_input_epoch == muse_input_call_epoch() && muse_voice_call_ready()) {
                 run_call(false, 0);
                 pre_reset();
@@ -2992,8 +3466,21 @@ static void voice_task(void *arg)
             continue;
         }
         if (!ok) {
+            atomic_store(&s_notes_mode, false);
             pre_reset();
             go_idle(why);   /* Muse failed it while recording */
+            continue;
+        }
+        if (!synthetic && held >= MIN_HELD_FRAMES && s_record_measured && s_record_loud_db < SILENT_HOLD_DB) {
+            /* Held with no speech: send nothing. The streamed start is
+             * cancelled before its end goes up, so Muse never gets a
+             * note; the kept copy is dropped, not saved for later. */
+            ESP_LOGI(TAG, "silent hold (loud1s %.1f dBFS): nothing sent", (double)s_record_loud_db);
+            atomic_store(&s_notes_mode, false);
+            muse_hatch_turn_cancel();
+            drop_rec();
+            pre_reset();
+            go_idle("Didn't catch that");
             continue;
         }
         AT("note's reply (Wi-Fi)");
@@ -3067,6 +3554,12 @@ float muse_voice_monitor_db(void)
 void muse_voice_request_chirp(void)
 {
     s_chirp = true;
+    muse_state_nudge();
+}
+
+void muse_voice_request_ding(void)
+{
+    s_ding = true;
     muse_state_nudge();
 }
 

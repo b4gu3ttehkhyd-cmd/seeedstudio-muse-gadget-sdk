@@ -280,7 +280,7 @@ static void link_talk_press(void)
 }
 
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
-#define USER_KEYS_WHEEL (MUSE_BTN_REVIEW_PREV | MUSE_BTN_REVIEW_NEXT)   /* the wheel's turns, a user's too */
+#define USER_KEYS_WHEEL 0   /* press-only wake: rolling the wheel never wakes */
 #else
 #define USER_KEYS_WHEEL 0
 #endif
@@ -487,12 +487,26 @@ static void restart(void)
 
 static void set_asleep(bool asleep, const char *why)
 {
-    if (asleep && NOTE_TOGGLED()) {
-        return;   /* never hide a recording note */
+    if (asleep && NOTE_TOGGLED() && !strcmp(why, "auto-sleep")) {
+        return;   /* auto-sleep never hides a recording note; the user's own
+                   * turn-off below ends it cleanly (Stop & send) instead */
     }
     if (asleep != muse_state_asleep()) {
         ESP_LOGI(TAG, "%s (%s)", asleep ? "sleeping" : "waking", why);
         muse_state_set_asleep(asleep);
+#if CONFIG_MUSE_REALTIME_VOICE
+        if (asleep && (muse_voice_in_call() || atomic_load(&s_call_pending)
+                       || muse_voice_notes_recording())) {
+            /* Closing the screen is Jeffrey's intentional hang-up: end the
+             * live call (mic/audio stop, back to idle on wake) instead of
+             * leaving it running behind a dark panel. Auto-sleep never
+             * reaches here in a call (check_sleep vetoes it), so the
+             * longer pause before auto-ending with the screen on is
+             * unchanged. */
+            ESP_LOGI(TAG, "screen closed in a call/note: ending it");
+            post(MUSE_PTT_END_CALL, false);
+        }
+#endif
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
         if (asleep) {
             muse_review_close();   /* auto-sleep too: waking shows the live caption */
@@ -1015,27 +1029,47 @@ static void watcher_buttons(unsigned ev)
     } else if (action == MUSE_WHEEL_SLEEP) {
         muse_review_close();
 #if CONFIG_MUSE_REALTIME_VOICE
-        if (muse_voice_in_call() || atomic_load(&s_call_pending)) {
-            muse_state_poke();
-            post(MUSE_PTT_END_CALL, false);
+        if (muse_voice_in_call() || atomic_load(&s_call_pending)
+            || muse_voice_notes_recording()) {
+            /* Wheel click is Jeffrey's turn-off: closing the screen ends
+             * the live/pending call (or stops & sends the note) cleanly,
+             * mic stops, idle face on wake. set_asleep posts END_CALL.
+             * Push-to-interrupt is the wheel HOLD, unchanged; the old
+             * click-to-interrupt left the call running behind a lit
+             * screen when he meant to turn the gadget off. */
+            set_asleep(true, "wheel click");
             return;
         }
 #endif
 #if CONFIG_MUSE_WATCHER_CAMERA
+        if (watcher_camera_preview_active()) {   /* wheel press exits camera to face */
+            watcher_camera_preview_close();
+            return;
+        }
         sleep_pending = true;
         sleep_deadline = now + 350;
 #else
         set_asleep(true, "wheel click");
 #endif
     }
-    if ((ev & (MUSE_BTN_REVIEW_PREV | MUSE_BTN_REVIEW_NEXT)) && !wheel.down) {
+    if ((ev & (MUSE_BTN_REVIEW_PREV | MUSE_BTN_REVIEW_NEXT)) && !wheel.down
+        && !muse_state_asleep()) {   /* press-only wake: a roll while asleep does nothing */
 #if CONFIG_MUSE_WATCHER_CAMERA
         sleep_pending = false;
 #endif
-        set_asleep(false, "wheel review");
         muse_state_poke();
-        if (muse_review_step(ev & MUSE_BTN_REVIEW_NEXT ? 1 : -1)) {
-            ESP_LOGI(TAG, "wheel: reviewing reply");
+        if (muse_latest_reply_wheel_scroll(ev & MUSE_BTN_REVIEW_NEXT ? 1 : -1)) {
+            ESP_LOGI(TAG, "wheel: scrolling page text");
+        } else if (muse_latest_reply_wheel_flip(ev & MUSE_BTN_REVIEW_NEXT ? 1 : -1)) {
+            ESP_LOGI(TAG, "wheel: flip page");
+        } else if (muse_review_step(ev & MUSE_BTN_REVIEW_NEXT ? 1 : -1)) {
+            char page[96];
+            int at = 0, pages = 0;
+            if (muse_review_page(page, sizeof(page), &at, &pages)) {
+                ESP_LOGI(TAG, "wheel: reply page %d/%d", at, pages);
+            } else {
+                ESP_LOGI(TAG, "wheel: reviewing reply");
+            }
         } else if (muse_state_mode(NULL) == MUSE_MODE_IDLE) {
             muse_state_set_caption("No reply yet");   /* not over an error or a turn's caption */
         }
@@ -1231,8 +1265,15 @@ static bool update_wifi_nap(TickType_t now, bool paused)
         s_nap_now = false;
         muse_state_set_as_if_battery(false);
     }
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    /* Speed over battery (Jeffrey): Wi-Fi never naps on its own, so live
+     * chat stays reachable and wake is instant. The bench ">nap" still works. */
+    bool nap = paused && !muse_voice_notes_waiting() && s_nap_now;
+    (void)low_since;
+#else
     bool nap = paused && !muse_voice_notes_waiting()
                && (s_nap_now || (s_cpu_low && now - low_since >= pdMS_TO_TICKS(WIFI_NAP_MS)));
+#endif
     if (nap != napping) {
         napping = nap;
         ESP_LOGI(TAG, "Wi-Fi %s", nap ? "napping" : "waking");
@@ -1275,9 +1316,16 @@ static void dedicated_buttons(unsigned ev)
         muse_state_poke();
         if (s_power_swallow) set_asleep(false, muse_board->power_button);
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
-        else if (muse_call_owner_active()) {
-            /* The owner's call only: an unproven central's call state shows the call screen but remaps no key,
-             * so power always sleeps the screen and the speaker key toggles the speaker. */
+        else if (muse_call_owner_active()
+#if CONFIG_MUSE_REALTIME_VOICE
+                 && !muse_voice_in_call() && !atomic_load(&s_call_pending)
+                 && !muse_voice_notes_recording()
+#endif
+        ) {
+            /* The owner's BLE call only: an unproven central's call state shows the call screen but remaps no key,
+             * so power always sleeps the screen and the speaker key toggles the speaker. A realtime
+             * Charm voice call/note is never volume-remapped: power sleeps the screen and
+             * set_asleep ends the call/note cleanly. */
             s_power_call = true;
             muse_call_volume_key(-1);
         }
@@ -1725,7 +1773,15 @@ static void input_task(void *arg)
         if (atomic_exchange(&s_call_toggle_req, false)) {
             muse_state_poke();
             set_asleep(false, "call button");
-            if (muse_voice_in_call() || atomic_load(&s_call_pending)) {
+            if (muse_voice_ptt_call()) {
+                /* A leftover PTT session (e.g. screen off/on after PTT) is
+                 * not a hands-free call to toggle off: end it and start a
+                 * fresh hands-free call, so Call never just ends. The
+                 * voice task stashes START_CALL while the PTT teardown
+                 * runs and runs it next. */
+                post(MUSE_PTT_END_CALL, false);
+                post(MUSE_PTT_START_CALL, false);
+            } else if (muse_voice_in_call() || atomic_load(&s_call_pending)) {
                 post(MUSE_PTT_END_CALL, false);
             } else {
                 post(MUSE_PTT_START_CALL, false);

@@ -76,12 +76,12 @@
 
 static const char *TAG = "muse_call";
 
-#define CALL_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 6)      /* 6 s of held audio while a PTT call connects */
-#define HANDS_FREE_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 2) /* 2 s of mic backlog in a hands-free call */
-#define DEFER_SAMPLES (MUSE_VC_MIC_RATE * 5)          /* 5 s of reply waiting for its turn or a release */
+#define CALL_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 20)     /* 20 s of held audio while a PTT call connects (PSRAM; speed over battery) */
+#define HANDS_FREE_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 4) /* 4 s of mic backlog in a hands-free call */
+#define DEFER_SAMPLES (MUSE_VC_MIC_RATE * 5)         /* 5 s jitter/defer (OOM fix: 10 s starved PSRAM) */
 #define PTT_TAIL_MS 1000                              /* quiet after held audio that's still the turn */
 
-#define CALL_OUT_BYTES (MUSE_VC_MIC_RATE * 2 * 4)     /* 4 s of reply */
+#define CALL_OUT_BYTES (MUSE_VC_MIC_RATE * 2 * 4)     /* 4 s reply jitter buffer (OOM fix) */
 #define DEC_BYTES (MUSE_VC_LINE_MAX / 4 * 3)          /* one line's audio at 24 kHz */
 #define OUT_SAMPLES (DEC_BYTES / 3 + 2)               /* ... at 16 kHz */
 /* Room for everything one inbound frame can complete: its own body plus a line
@@ -153,6 +153,8 @@ static std::atomic<uint32_t> s_end_gen{0};         /* the call the voice task la
  * sees half of an edge: generation (16 bits), press number (15), held (1). */
 static std::atomic<uint32_t> s_talk_word{0};
 static std::atomic<uint32_t> s_flush_req{0}, s_flush_ack{0};
+static std::atomic<uint32_t> s_interrupt_req{0};   /* hands-free barge-in presses */
+static uint32_t s_interrupt_seen;
 static std::atomic<uint32_t> s_press_req{0}, s_press_ack{0}, s_press_clean{0};
 static std::atomic<uint32_t> s_status{0};
 static std::atomic<uint32_t> s_in_written{0};      /* bytes the voice task put in s_in */
@@ -246,7 +248,11 @@ static int64_t now_us(void)
 
 static void *big_alloc(size_t n)
 {
-    return heap_caps_malloc_prefer(n, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+#if CONFIG_SPIRAM
+    return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); /* no internal spill */
+#else
+    return heap_caps_malloc(n, MALLOC_CAP_8BIT);
+#endif
 }
 
 /* ---- To the voice task ---- */
@@ -1031,8 +1037,11 @@ static void play(const muse_vc_event_t &ev, int64_t now)
         }
         return;
     }
-    if (xStreamBufferSpacesAvailable(s_out) < bytes) {
-        s_dropped_audio++;
+    if (s_defer.len || xStreamBufferSpacesAvailable(s_out) < bytes) {
+        /* Wi-Fi stall then burst: hold in jitter ring, drain in poll,
+         * never drop a sentence just because playback is behind. */
+        if (!ring_push(&s_defer, s_pcm, (size_t)n)) s_dropped_audio++;
+        else { s_last_pcm_us = now; s_frames_out++; }
         return;
     }
     s_last_pcm_us = now;
@@ -1153,19 +1162,29 @@ static void on_line(void *ctx, const char *line, size_t len)
 
 static const int16_t s_quiet[MIC_PIECE] = {};
 
+/* Sends a queued response.cancel (a press/interrupt stopped the reply). */
+static bool send_cancel(void)
+{
+    if (!s_cancel[0] || !s_media_id) {
+        return true;
+    }
+    char esc[MUSE_VC_TURN_ID_MAX * 6 + 1], cancel[sizeof(esc) + 64];
+    if (muse_vc_json_escape(s_cancel, esc, sizeof(esc))) {
+        int n = snprintf(cancel, sizeof(cancel), "{\"type\":\"response.cancel\",\"response_id\":\"%s\"}\n", esc);
+        if (n > 0 && (size_t)n < sizeof(cancel) &&
+            !muse_session_call_send(s_media_id, reinterpret_cast<const uint8_t *>(cancel), (size_t)n, false)) {
+            return false;
+        }
+    }
+    s_cancel[0] = '\0';
+    return true;
+}
+
 /* A push-to-talk call's uplink: held audio, then quiet. */
 static bool pump_ptt(int64_t now)
 {
-    if (s_cancel[0]) {
-        char esc[MUSE_VC_TURN_ID_MAX * 6 + 1], cancel[sizeof(esc) + 64];
-        if (muse_vc_json_escape(s_cancel, esc, sizeof(esc))) {
-            int n = snprintf(cancel, sizeof(cancel), "{\"type\":\"response.cancel\",\"response_id\":\"%s\"}\n", esc);
-            if (n > 0 && (size_t)n < sizeof(cancel) &&
-                !muse_session_call_send(s_media_id, reinterpret_cast<const uint8_t *>(cancel), (size_t)n, false)) {
-                return false;
-            }
-        }
-        s_cancel[0] = '\0';
+    if (!send_cancel()) {
+        return false;
     }
     if (s_talk) {
         muse_vc_call_activity(&s_call, now);   /* holding the button isn't idle */
@@ -1218,6 +1237,9 @@ static bool pump_ptt(int64_t now)
 
 static bool pump_mic(int64_t now)
 {
+    if (s_call.state == MUSE_VC_LIVE && !send_cancel()) {
+        return false;   /* a hands-free interrupt's cancel goes before more mic */
+    }
     if (ptt_keeps_audio() && s_call.state != MUSE_VC_LIVE) {
         drop_before_call();   /* held audio waits for the call */
         return true;
@@ -1292,6 +1314,7 @@ static bool begin_call(uint32_t gen)
     }
     int64_t now = now_us();
     muse_vc_call_begin(&s_call, id, now);
+    s_call.ptt = s_ptt;   /* server stop ends PTT; hands-free only on the caller's ask */
     muse_vc_lines_init(&s_lines, s_line_buf, MUSE_VC_LINE_MAX);
     muse_vc_resampler_init(&s_down, MUSE_VC_WIRE_RATE, MUSE_VC_MIC_RATE);
     muse_vc_uplink_init(&s_up);
@@ -1398,6 +1421,26 @@ static void take_commands(int64_t now)
     } else if (end && end == s_call_gen) {
         take(muse_vc_call_hang_up(&s_call, MUSE_VC_END_LOCAL, now));
     }
+    uint32_t irq = s_interrupt_req.load();
+    if (irq != s_interrupt_seen) {
+        s_interrupt_seen = irq;
+        if (!s_ptt && s_call.state == MUSE_VC_LIVE) {
+            /* Hands-free barge-in (wheel press): cancel Muse's reply on the
+             * server, drop its queued audio, and let the mic through. Local
+             * muting alone left the reply generating and the gate shut. */
+            s_cancel[0] = '\0';
+            if (s_call.open_response[0]) {
+                strlcpy(s_cancel, s_call.open_response, sizeof(s_cancel));
+            }
+            muse_vc_reply_gate_press(s_gate);
+            defer_clear();
+            ring_clear(&s_wait);
+            s_flush_req.fetch_add(1);
+            s_reply[0] = '\0';
+            muse_vc_call_activity(&s_call, now);
+            ESP_LOGI(TAG, "interrupt: reply cancelled, mic open");
+        }
+    }
     uint32_t w = s_talk_word.load();
     if (s_ptt && !(s_st & ST_ENDED) && (w >> 16) == (newest_gen() & 0xffff)) {
         uint32_t press = (w >> 1) & 0x7fff;
@@ -1452,6 +1495,15 @@ bool muse_voice_call_poll(void)
             return false;
         }
     }
+    if (!s_ptt && s_defer.len && taking_audio()) {
+        while (s_defer.len) {
+            const int16_t *dp; size_t dn = ring_peek(&s_defer, &dp);
+            size_t room = xStreamBufferSpacesAvailable(s_out) / sizeof(int16_t);
+            dn = dn < room ? dn : room;
+            if (!dn) break;
+            out_write(dp, dn); ring_pop(&s_defer, dn);
+        }
+    }
     if (s_ptt) {
         if (s_stop_drain_until && now >= s_stop_drain_until) defer_clear();
         defer_flush();
@@ -1483,7 +1535,7 @@ bool muse_voice_call_rx_full(void)
          * (turn_started, a release) comes the same way. */
         return ptt_playable() && (DEFER_SAMPLES - s_defer.len) * sizeof(int16_t) < OUT_ROOM;
     }
-    return xStreamBufferSpacesAvailable(s_out) < OUT_ROOM;
+    return xStreamBufferSpacesAvailable(s_out) < OUT_ROOM && (DEFER_SAMPLES - s_defer.len) * sizeof(int16_t) < OUT_ROOM;
 }
 
 void muse_voice_call_head(int64_t id, int status, const char *date, size_t date_len)
@@ -1671,6 +1723,15 @@ extern "C" void muse_voice_call_set_talking(bool held)
     muse_session_call_wake();
 }
 
+extern "C" void muse_voice_call_interrupt(void)
+{
+    if (s_inited && v_call && !v_ptt) {
+        s_interrupt_req.fetch_add(1);
+        drain_out();   /* the old reply stops now; the session cancels it */
+        muse_session_call_wake();
+    }
+}
+
 extern "C" void muse_voice_call_end(void)
 {
     if (s_inited) {
@@ -1702,11 +1763,19 @@ extern "C" bool muse_voice_call_audio(const int16_t *pcm, size_t frames)
     }
     if (v_ptt) {
         uint32_t st;
-        if (!v_talking || v_overflow || (status_mine(&st) && (st & (ST_HOLD | ST_ENDED)))) {
-            return false;   /* only held audio goes up; after a gap, none of the rest of the hold */
+        if (!v_talking || (status_mine(&st) && (st & (ST_HOLD | ST_ENDED)))) {
+            return false;   /* only held audio goes up */
         }
         if (xStreamBufferSpacesAvailable(s_in) < bytes) {
-            v_overflow = true;
+            /* Session behind (slow connect/Wi-Fi): drop this chunk and keep
+             * capturing instead of latching overflow, which killed the rest
+             * of the hold and repeated "Mic buffer full" every loop. The
+             * 20 s PSRAM buffer makes this rare; a brief gap beats a dead
+             * turn. Log once per press. */
+            if (!v_overflow) {
+                v_overflow = true;   /* warned flag; capture continues below */
+                ESP_LOGW(TAG, "mic buffer full: dropping chunks until the session drains");
+            }
             return false;
         }
     } else if (xStreamBufferBytesAvailable(s_in) + bytes > HANDS_FREE_IN_BYTES ||
@@ -1814,7 +1883,7 @@ extern "C" void muse_voice_call_ptt_status(muse_voice_call_ptt_status_t *out)
     out->talking = v_talking;
     out->hold = st & ST_HOLD;
     out->heard = st & ST_HEARD;
-    out->capture = v_talking && !out->hold && !v_overflow;
+    out->capture = v_talking && !out->hold;
     out->sending = (st & ST_SENDING) || v_talking;
     out->reply_open = st & ST_REPLY_OPEN;
     out->reply_audio = st & ST_REPLY_AUDIO;

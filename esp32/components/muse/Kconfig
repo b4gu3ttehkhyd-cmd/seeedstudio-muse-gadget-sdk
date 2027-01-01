@@ -109,17 +109,19 @@ menu "Muse"
     # The component manager resolves manifests before all managed Kconfigs.
     config MUSE_AVATAR_DEPS
         string
-        default "y" if MUSE_AVATAR_SYNC || MUSE_PIXEL_AVATAR
+        default "y" if MUSE_AVATAR_SYNC || MUSE_PIXEL_AVATAR || MUSE_WATCHER_CAMERA
         default "n"
 
     config MUSE_LATEST_REPLY
         bool "Latest reply screen"
-        depends on MUSE_BOARD_WAVESHARE_S3_175C && SPIRAM && MUSE_HATCH
+        depends on (MUSE_BOARD_WAVESHARE_S3_175C || MUSE_BOARD_SENSECAP_WATCHER) && SPIRAM && MUSE_HATCH
         default y
         help
             Swipe right from Main to reread the latest received answer.
             Keeps up to 32 KiB in PSRAM until reboot; receiver message slots
-            use 256 KiB. No conversation text is written to flash.
+            use 256 KiB. No conversation text is written to flash. On the
+            SenseCAP Watcher this also adds the chat-history, notes and
+            (with the camera) gallery pages left of it, all RAM-only.
 
     choice MUSE_BOARD
         prompt "Board with the full UI"

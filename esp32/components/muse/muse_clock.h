@@ -34,6 +34,11 @@ extern "C" {
 /* From the phone: unix_ms (UTC), and the offset / flags when it sent them.
  * store false: they apply in RAM only (an unproven central on a set-up gadget). */
 void muse_clock_set(int64_t unix_ms, bool has_offset, int16_t offset_min, bool has_flags, uint8_t flags, bool store);
+/* Wi-Fi is up (got an IP): sync UTC over SNTP so the clock (and the CLASS
+ * page) works after a reboot without the phone. The phone's saved UTC
+ * offset and 12/24-hour flags are preserved, never overwritten. Safe to
+ * call on every got-IP; SNTP starts once and keeps the clock corrected. */
+void muse_clock_sync_wifi(void);
 /* An owner change (main/app.c forget_owner_live(); main/owner_data.c erases the records): the live offset back to
  * UTC and the flags to their defaults, before anything could store them again. */
 void muse_clock_forget_owner(void);

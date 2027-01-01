@@ -241,9 +241,13 @@ static void speech_chain_init(void)
         memset(s_chain, 0, sizeof(*s_chain));
     }
     bool on;
-    muse_spk_dsp_config(NULL, &on, NULL);
-    ESP_LOGI(TAG, "speaker speech chain %s%s", on ? "on" : "off (>spk.dsp)",
-             s_chain ? "" : " (no memory: the device's sounds unchained)");
+    muse_spk_dsp_cfg_t cfg;
+    muse_spk_dsp_config(&cfg, &on, NULL);
+    ESP_LOGI(TAG, "speaker speech chain %s%s (hpf %.0f Hz, thr %.0f dB, %.0f:1, makeup +%.0f dB, ceil %.0f dBFS)",
+             on ? "on" : "off (>spk.dsp)",
+             s_chain ? "" : " (no memory: the device's sounds unchained)",
+             (double)cfg.hpf_hz, (double)cfg.thr_db, (double)cfg.ratio,
+             (double)cfg.makeup_db, (double)cfg.ceil_db);
 }
 
 static esp_err_t read_input(size_t frames)
@@ -662,6 +666,7 @@ void muse_audio_write_end(void)
     if (s_chain) {
         static const int16_t zeros[MUSE_SPK_DSP_LOOKAHEAD];
         muse_audio_write(zeros, MUSE_SPK_DSP_LOOKAHEAD);   /* the look-ahead's last 2 ms out */
+        muse_spk_chain_reset(s_chain);   /* no DSP state buildup across replies (crackle that only a reset cleared) */
     }
 }
 
@@ -701,11 +706,11 @@ float muse_audio_dbfs(const int16_t *mono, size_t frames)
     if (!frames) {
         return -100.0f;
     }
-    double acc = 0;
+    uint64_t acc = 0;   /* integer sum: no soft-double per sample (optimize) */
     for (size_t i = 0; i < frames; i++) {
-        acc += (double)mono[i] * mono[i];
+        acc += (uint64_t)((int32_t)mono[i] * mono[i]);
     }
-    float db = to_db(acc / frames);
+    float db = to_db((double)acc / frames);
     return db < -100.0f ? -100.0f : db;
 }
 
@@ -756,7 +761,7 @@ void muse_audio_notify(void)
             phase += 2.0f * (float)M_PI * NOTES[k] / MUSE_AUDIO_RATE;
             float env = (x < 0.05f ? x / 0.05f : 1.0f) * expf(-4.0f * x);
             float v = sinf(phase) + 0.25f * sinf(2.0f * phase);
-            buf[i] = (int16_t)(v * env * 6000.0f);
+            buf[i] = (int16_t)(v * env * 6000.0f * muse_settings_ding_volume() / 100.0f);   /* ding slider; voice volume separate */
         }
         muse_audio_write(buf, N);
     }

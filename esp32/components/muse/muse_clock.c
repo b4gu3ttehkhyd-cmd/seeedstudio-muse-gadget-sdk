@@ -21,6 +21,7 @@
 
 #include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_netif_sntp.h"
 #include "freertos/FreeRTOS.h"
 #include "nvs.h"
 
@@ -94,6 +95,39 @@ void muse_clock_set(int64_t unix_ms, bool has_offset, int16_t offset_min, bool h
     }
     ESP_LOGI(TAG, "set from the phone%s: UTC offset %+d min, %s clock%s", first ? " (first since power-on)" : "",
              off, fl & 1 ? "24-hour" : "12-hour", store ? "" : " (not stored: no token proof)");
+}
+
+static bool s_sntp_started;
+
+static void sntp_synced(struct timeval *tv)
+{
+    (void)tv;   /* SNTP already set the system clock (immediate sync) */
+    load();     /* the phone's saved offset/flags, preserved as they are */
+    portENTER_CRITICAL(&s_mux);
+    bool first = s_synced != SYNCED_MAGIC;
+    s_synced = SYNCED_MAGIC;
+    int16_t off = s_offset;
+    portEXIT_CRITICAL(&s_mux);
+    ESP_LOGI(TAG, "synced over Wi-Fi (SNTP)%s: UTC offset %+d min kept",
+             first ? " (first since power-on)" : "", off);
+}
+
+void muse_clock_sync_wifi(void)
+{
+    if (s_sntp_started) {
+        return;   /* SNTP keeps correcting; a reconnect needs no restart */
+    }
+    esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+    config.sync_cb = sntp_synced;
+    config.smooth_sync = false;
+    esp_err_t err = esp_netif_sntp_init(&config);
+    if (err == ESP_OK) {
+        s_sntp_started = true;
+        ESP_LOGI(TAG, "SNTP clock sync started over Wi-Fi");
+    } else {
+        ESP_LOGW(TAG, "SNTP start failed (%s); will retry on the next Wi-Fi connection",
+                 esp_err_to_name(err));
+    }
 }
 
 void muse_clock_forget_owner(void)

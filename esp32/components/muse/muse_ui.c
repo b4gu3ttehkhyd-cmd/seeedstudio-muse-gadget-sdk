@@ -116,6 +116,8 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #endif
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
 #include "muse_review.h"
+#include "esp_netif.h"
+#include "ping/ping_sock.h"
 #endif
 #if CONFIG_MUSE_APP_VIEW
 #include "muse_app_view.h"
@@ -213,7 +215,7 @@ static void tile_changed_cb(lv_event_t *e)
     lv_obj_t *tv = lv_event_get_target(e);
     s_face_active = (lv_tileview_get_tile_active(tv) == s_face);
 #if CONFIG_MUSE_LATEST_REPLY
-    muse_latest_reply_set_visible(lv_tileview_get_tile_active(tv) == muse_latest_reply_tile());
+    muse_latest_reply_set_active(lv_tileview_get_tile_active(tv));
 #endif
 }
 
@@ -248,9 +250,10 @@ bool muse_ui_volume_swiping(void)
 }
 static lv_obj_t *s_settings;
 static lv_obj_t *s_status;     /* the Status page, one swipe right of the home */
-/* Page dots, at most: the latest reply (CONFIG_MUSE_LATEST_REPLY), Status
- * (the v1.0 home), the face or home, Settings; s_ndots of them are made. */
-#define PAGE_DOTS 4
+/* Page dots, at most: the Watcher pages and latest reply
+ * (CONFIG_MUSE_LATEST_REPLY), Status (the v1.0 home), the face or home,
+ * Settings; s_ndots of them are made. */
+#define PAGE_DOTS 7
 static lv_obj_t *s_dots[PAGE_DOTS];
 static int s_ndots;
 /* The v1.0 home: the reference layout on every full-layout touch
@@ -389,8 +392,9 @@ static void turn_dot_sync(void)
     if (s_avatar_up && s_avatar_std) {
         kind = MUSE_TURN_DOT_OFF;   /* Muse's own thinking and speaking show it */
     }
-    /* No dot in a realtime voice call: its screens stay as the call has them. */
-    bool in_call = muse_voice_in_call();
+    /* No dot in a realtime voice call: its screens stay as the call has them.
+     * A PTT turn is not shown as a call, so its dot stays. */
+    bool in_call = muse_voice_in_call() && !muse_voice_ptt_call();
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
     in_call = in_call || muse_call_active();
 #endif
@@ -1988,16 +1992,22 @@ static void build_screen(void)
         muse_theme_set_style_bg_color(s_tv, lv_color_black(), 0);
         lv_obj_set_style_bg_opa(s_tv, LV_OPA_COVER, 0);
         lv_obj_set_scrollbar_mode(s_tv, LV_SCROLLBAR_MODE_OFF);
+        /* Page switching glitch: elastic/momentum overshoot + long anim
+         * tore against the face canvas redraw. Short, damped paging. */
+        lv_obj_remove_flag(s_tv, LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM);
+        lv_obj_set_style_anim_duration(s_tv, 180, 0);
         bool left_pages = s_home;   /* pages left of the face or home */
 #if CONFIG_MUSE_LATEST_REPLY
-        /* The latest reply first (column 0, muse_latest_reply.c); on the v1.0
-         * home, Status between it and the home. */
+        /* The latest reply (and on the Watcher its history/notes/gallery
+         * pages) first (muse_latest_reply.c); on the v1.0 home, Status
+         * between them and the home. */
         muse_latest_reply_build(s_tv, caption_font_for);
         left_pages = true;
+        int left = muse_latest_reply_left_pages();
         if (s_home) {
-            s_status = lv_tileview_add_tile(s_tv, 1, 0, LV_DIR_HOR);
+            s_status = lv_tileview_add_tile(s_tv, left, 0, LV_DIR_HOR);
         }
-        s_face = lv_tileview_add_tile(s_tv, s_home ? 2 : 1, 0, LV_DIR_HOR);
+        s_face = lv_tileview_add_tile(s_tv, left + (s_home ? 1 : 0), 0, LV_DIR_HOR);
 #else
         if (s_home) {
             /* Status <- swipe right - home - swipe left -> Settings. */
@@ -2018,7 +2028,9 @@ static void build_screen(void)
         muse_theme_set_style_bg_color(s_face, lv_color_black(), 0);
         lv_obj_set_style_bg_opa(s_face, LV_OPA_COVER, 0);
 #if CONFIG_MUSE_LATEST_REPLY
-        s_settings = lv_tileview_add_tile(s_tv, s_home ? 3 : 2, 0, LV_DIR_LEFT);
+        s_settings = lv_tileview_add_tile(s_tv,
+                                          muse_latest_reply_left_pages() + (s_home ? 2 : 1),
+                                          0, LV_DIR_LEFT);
 #else
         s_settings = lv_tileview_add_tile(s_tv, s_home ? 2 : 1, 0, LV_DIR_LEFT);
 #endif
@@ -2324,10 +2336,18 @@ static void build_screen(void)
 static void on_cover_event(lv_event_t *e)
 {
     if (lv_event_get_code(e) == LV_EVENT_PRESSED) {
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+        /* Press-only wake (Phase 2 slice G): screen touch must not wake
+         * the Watcher; the wheel press does (muse_input.c). The cover
+         * stays up and swallows the tap. Rolling-the-wheel wake is in
+         * muse_input.c / the board file, the other lane's hook. */
+        return;
+#else
         /* Wake on touch; keep the (now clear) cover until release so the tap
          * doesn't land on whatever is underneath. */
         muse_state_set_asleep(false);
         lv_obj_set_style_bg_opa(s_cover, LV_OPA_TRANSP, 0);
+#endif
     } else if (!muse_state_asleep()) {
         lv_obj_add_flag(s_cover, LV_OBJ_FLAG_HIDDEN);
     }
@@ -2544,7 +2564,7 @@ static void notify_sync(void)
 static void on_camera_hint_clicked(lv_event_t *e)
 {
     (void)e;
-    if (watcher_camera_preview_active()) watcher_camera_preview_toggle();
+    if (watcher_camera_preview_active()) watcher_camera_preview_close();
 }
 #endif
 
@@ -2834,10 +2854,11 @@ static void build_overlays(void)
     build_volume_hint();
 
     /* Page dots: Status, home, Settings on the v1.0 home; else face, Settings;
-     * the latest reply's first (CONFIG_MUSE_LATEST_REPLY). Sized and placed
-     * 8 px on a 20 px pitch at 466. */
+     * the latest reply's (and the Watcher pages') first
+     * (CONFIG_MUSE_LATEST_REPLY). Sized and placed 8 px on a 20 px pitch
+     * at 466. */
 #if CONFIG_MUSE_LATEST_REPLY
-    const int latest = 1;
+    const int latest = muse_latest_reply_left_pages();
 #else
     const int latest = 0;
 #endif
@@ -2874,7 +2895,7 @@ static void build_overlays(void)
     lv_obj_set_style_radius(s_camera_hint, 18, 0);
     lv_obj_add_flag(s_camera_hint, LV_OBJ_FLAG_HIDDEN);
     lv_obj_t *hint_text = lv_label_create(s_camera_hint);
-    lv_label_set_text(hint_text, "Tap to take a photo");
+    lv_label_set_text(hint_text, "X  Back to Tofu");
     lv_obj_center(hint_text);
     lv_obj_add_event_cb(s_camera_hint, on_camera_hint_clicked, LV_EVENT_CLICKED, NULL);
 #endif
@@ -3164,7 +3185,13 @@ static void update_card_wake(void)
 
 static void update_chrome(float now)
 {
-    muse_options_ui_tick(face_shown() && !muse_voice_in_call() && !s_image_dsc.data &&
+    /* The tappable-options overlay (top layer) stays available over the
+     * face and over the reading pages, above captions and camera alike. */
+    bool options_page = face_shown();
+#if CONFIG_MUSE_LATEST_REPLY
+    if (s_tv) options_page = options_page || muse_latest_reply_is_page(lv_tileview_get_tile_active(s_tv));
+#endif
+    muse_options_ui_tick(options_page && !muse_voice_in_call() && !s_image_dsc.data &&
                          muse_state_mode(NULL) != MUSE_MODE_LISTENING &&
                          lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN));
     if (now < s_next_settings_tick) {
@@ -3186,8 +3213,12 @@ static void update_chrome(float now)
         s_swipe_enabled = (!page || !subpage) && !muse_home_holding() && !call && !locked;
         update_tileview_swipe();   /* nor while the screen mic, a volume swipe or a toggled note holds it */
         int dot = page ? s_ndots - 1 : active == s_face ? s_ndots - 2 : active == s_status ? s_ndots - 3 : 0;
+#if CONFIG_MUSE_LATEST_REPLY
+        int page_dot = muse_latest_reply_dot(active);
+        if (page_dot >= 0) dot = page_dot;
+#endif
         bool bench = muse_home_bench_shown();   /* the "Bench" mark takes their place */
-        int shown = dot * 2 + (page && subpage) + (locked ? 8 : 0) + (bench ? 16 : 0);
+        int shown = dot * 4 + (page && subpage) + (locked ? 32 : 0) + (bench ? 64 : 0);
         if (shown != s_shown_page) {
             for (int i = 0; i < s_ndots; i++) {
                 muse_theme_set_style_bg_color(s_dots[i], lv_color_hex(i == dot ? COLOR_DOT_ON : COLOR_DOT_OFF), 0);
@@ -3207,7 +3238,7 @@ static void update_chrome(float now)
          * the latest reply is a page to read, not a menu: it stays. */
         bool reading = false;
 #if CONFIG_MUSE_LATEST_REPLY
-        reading = active == muse_latest_reply_tile();
+        reading = muse_latest_reply_is_page(active);
 #endif
         if (active != s_face && !reading && ui_inactive_ms() > MENU_IDLE_CLOSE_MS) {
             muse_settings_ui_go_home();
@@ -4001,8 +4032,8 @@ void muse_ui_page_name(char *buf, size_t n)
     } else if (s_status && lv_tileview_get_tile_active(s_tv) == s_status) {
         strlcpy(buf, "status", n);
 #if CONFIG_MUSE_LATEST_REPLY
-    } else if (lv_tileview_get_tile_active(s_tv) == muse_latest_reply_tile()) {
-        strlcpy(buf, "latest_reply", n);
+    } else if (muse_latest_reply_page_name(lv_tileview_get_tile_active(s_tv))) {
+        strlcpy(buf, muse_latest_reply_page_name(lv_tileview_get_tile_active(s_tv)), n);
 #endif
     } else if (lv_tileview_get_tile_active(s_tv) != s_settings) {
         strlcpy(buf, "face", n);
@@ -4075,6 +4106,71 @@ static void volume_watch(void)
         ESP_LOGI(TAG, "volume %d%% (%s): on the caption line", v, by);
     }
 }
+
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+/* Wi-Fi ping for the Charm face: one ICMP echo to the gateway every 30 s, skipped in call.
+ * Gateway latency isolates the local Wi-Fi link (weak signal, pocket
+ * router, modem sleep) from Muse/server slowness. -2 unknown, -1 timeout. */
+static atomic_int s_wifi_ping_ms = -2;
+static atomic_bool s_wifi_ping_busy;
+static int64_t s_wifi_ping_last_us;
+
+static void wifi_ping_success(esp_ping_handle_t hdl, void *args)
+{
+    (void)args;
+    uint32_t elapsed = 0;
+    if (esp_ping_get_profile(hdl, ESP_PING_PROF_TIMEGAP, &elapsed, sizeof(elapsed)) == ESP_OK)
+        atomic_store(&s_wifi_ping_ms, (int)elapsed);
+}
+static void wifi_ping_timeout(esp_ping_handle_t hdl, void *args)
+{
+    (void)hdl; (void)args;
+    atomic_store(&s_wifi_ping_ms, -1);
+}
+static void wifi_ping_end(esp_ping_handle_t hdl, void *args)
+{
+    (void)args;
+    esp_ping_delete_session(hdl);
+    atomic_store(&s_wifi_ping_busy, false);
+}
+static int wifi_ping_poll(bool connected)
+{
+    if (!connected) {
+        atomic_store(&s_wifi_ping_ms, -2);
+        return -2;
+    }
+    int64_t now = esp_timer_get_time();
+    if (!atomic_load(&s_wifi_ping_busy) && now - s_wifi_ping_last_us >= 30000000 && !muse_voice_in_call()) {
+        esp_netif_t *netif = esp_netif_get_default_netif();
+        esp_netif_ip_info_t info;
+        if (netif && esp_netif_get_ip_info(netif, &info) == ESP_OK && info.gw.addr) {
+            esp_ping_config_t config = ESP_PING_DEFAULT_CONFIG();
+            config.count = 1;
+            config.timeout_ms = 1500;
+            config.data_size = 16;
+            IP_SET_TYPE_VAL(config.target_addr, IPADDR_TYPE_V4);
+            ip_2_ip4(&config.target_addr)->addr = info.gw.addr;
+            esp_ping_callbacks_t cbs = {
+                .on_ping_success = wifi_ping_success,
+                .on_ping_timeout = wifi_ping_timeout,
+                .on_ping_end = wifi_ping_end,
+            };
+            esp_ping_handle_t ping;
+            atomic_store(&s_wifi_ping_busy, true);
+            s_wifi_ping_last_us = now;
+            if (esp_ping_new_session(&config, &cbs, &ping) != ESP_OK) {
+                atomic_store(&s_wifi_ping_busy, false);
+                atomic_store(&s_wifi_ping_ms, -1);
+            } else if (esp_ping_start(ping) != ESP_OK) {
+                esp_ping_delete_session(ping);
+                atomic_store(&s_wifi_ping_busy, false);
+                atomic_store(&s_wifi_ping_ms, -1);
+            }
+        }
+    }
+    return atomic_load(&s_wifi_ping_ms);
+}
+#endif
 
 static void frame_tick_body(void)
 {
@@ -4226,10 +4322,15 @@ static void frame_tick_body(void)
         muse_power_t pw = muse_state_power();
         muse_mode_t charm_mode = (mode == MUSE_MODE_SPEAKING && muse_voice_reply_waiting()) ? MUSE_MODE_IDLE : mode;
         muse_charm_ui_tick(charm_mode, now, s_level, muse_state_happiness(),
-                           muse_voice_in_call(), muse_voice_call_view() == MUSE_VOICE_VIEW_WORKING,
+                           muse_voice_in_call() && !muse_voice_ptt_call(),   /* PTT is a turn, not a call: no Live/end-call face */ muse_voice_call_view() == MUSE_VOICE_VIEW_WORKING,
                            shown, rev_pos, ws.state == MUSE_WIFI_CONNECTED,
                            pw.battery_pct, pw.usb, pw.charging, muse_settings_speaker_on(),
-                           hs.state != MUSE_HATCH_NOT_SET, bs.name);
+                           hs.state != MUSE_HATCH_NOT_SET, bs.name,
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+                           wifi_ping_poll(ws.state == MUSE_WIFI_CONNECTED), ws.rssi);
+#else
+                           -2, ws.rssi);
+#endif
         return;
     }
 #endif
@@ -4482,6 +4583,10 @@ void muse_ui_goto(const char *page)
     lv_display_trigger_activity(NULL);   /* counts as a touch for the menu's 30 s close */
     if (!strcmp(page, "status") && s_status) {
         lv_tileview_set_tile(s_tv, s_status, LV_ANIM_OFF);
+#if CONFIG_MUSE_LATEST_REPLY
+    } else if (muse_latest_reply_goto(page)) {
+        /* history / notes / gallery / latest_reply */
+#endif
     } else if (!strncmp(page, "settings", 8)) {
         lv_tileview_set_tile(s_tv, s_settings, LV_ANIM_OFF);
         muse_settings_ui_go_home();
@@ -4750,7 +4855,7 @@ void muse_ui_camera_hint(bool visible)
 {
     if (!s_ready || !s_camera_hint) return;
     muse_board->display_lock(-1);
-    if (visible) lv_obj_remove_flag(s_camera_hint, LV_OBJ_FLAG_HIDDEN);
+    if (visible) { lv_obj_remove_flag(s_camera_hint, LV_OBJ_FLAG_HIDDEN); lv_obj_move_foreground(s_camera_hint); }
     else lv_obj_add_flag(s_camera_hint, LV_OBJ_FLAG_HIDDEN);
     muse_board->display_unlock();
 }

@@ -15,10 +15,13 @@
 #endif
 
 #include "sdkconfig.h"
+#include "muse_board.h"
 #include "muse_input.h"
+#include "muse_latest_reply.h"
 #include "muse_settings.h"
 #include "muse_state.h"
 #include "muse_text.h"
+#include "muse_voice.h"
 #if CONFIG_MUSE_TOFU_AVATAR
 #include "muse_tofu_sprites.h"
 #endif
@@ -118,8 +121,14 @@ static lv_obj_t *s_top_pill;
 static lv_obj_t *s_wifi_dot;
 static lv_obj_t *s_status_lbl;
 static lv_obj_t *s_batt_lbl;
+static lv_obj_t *s_ping_lbl;
+static char s_last_ping[40];
 static lv_obj_t *s_call_btn, *s_call_lbl;
-static lv_obj_t *s_mute_btn, *s_mute_lbl;
+static lv_obj_t *s_flash_btn, *s_flash_overlay;
+static bool s_flash_on;
+static lv_obj_t *s_mute_btn, *s_mute_lbl;   /* speaker mute (right button) */
+static lv_obj_t *s_mic_btn, *s_mic_lbl;     /* in-call mic mute pill */
+static int s_last_mic_muted = -1;
 static lv_obj_t *s_cap_card, *s_cap_lbl, *s_rev_lbl;
 
 static int s_tofu_base_y;
@@ -139,40 +148,60 @@ static char s_last_batt[24];
 static char s_last_rev[24];
 
 #if CONFIG_MUSE_TOFU_AVATAR
-static uint8_t *s_tofu_buf;
+/* Decoded-frame cache: keep 4 slots. 12 slots (~1.7MB PSRAM) starved
+ * TLS/LVGL and panic-looped on device (2027-01-02); speed must fit RAM. */
+#define TOFU_CACHE_SLOTS 4
+static uint8_t *s_tofu_cache[TOFU_CACHE_SLOTS];
+static int s_tofu_cache_id[TOFU_CACHE_SLOTS] = {-1, -1, -1, -1};
+static uint8_t s_tofu_cache_age[TOFU_CACHE_SLOTS];
 static lv_image_dsc_t s_tofu_dsc;
 static int s_last_frame = -1;
 
-static void ensure_tofu_buf(void)
+static uint8_t *tofu_cache_slot(int id, bool *hit)
 {
-    if (s_tofu_buf) return;
-    size_t cap = (size_t)TOFU_SPRITE_MAX_W * (size_t)TOFU_SPRITE_MAX_H * 3u;
-#ifdef ESP_PLATFORM
-    s_tofu_buf = (uint8_t *)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_tofu_buf) {
-        s_tofu_buf = (uint8_t *)heap_caps_malloc(cap, MALLOC_CAP_8BIT);
+    int victim = 0;
+    for (int i = 0; i < TOFU_CACHE_SLOTS; i++) {
+        if (s_tofu_cache[i] && s_tofu_cache_id[i] == id) {
+            s_tofu_cache_age[i] = 0;
+            *hit = true;
+            return s_tofu_cache[i];
+        }
+        if (s_tofu_cache_age[i] > s_tofu_cache_age[victim]) victim = i;
     }
+    *hit = false;
+    if (!s_tofu_cache[victim]) {
+        size_t cap = (size_t)TOFU_SPRITE_MAX_W * (size_t)TOFU_SPRITE_MAX_H * 3u;
+#ifdef ESP_PLATFORM
+        /* PSRAM only: never spill a ~140KB sprite into internal heap. */
+        s_tofu_cache[victim] = (uint8_t *)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 #else
-    s_tofu_buf = (uint8_t *)malloc(cap);
+        s_tofu_cache[victim] = (uint8_t *)malloc(cap);
 #endif
+        if (!s_tofu_cache[victim]) return NULL;
+    }
+    for (int i = 0; i < TOFU_CACHE_SLOTS; i++) if (s_tofu_cache_age[i] < 250) s_tofu_cache_age[i]++;
+    s_tofu_cache_age[victim] = 0;
+    s_tofu_cache_id[victim] = id;
+    return s_tofu_cache[victim];
 }
 
 static void set_tofu_frame(tofu_frame_id_t id)
 {
     if (!s_tofu || (int)id == s_last_frame || id >= TOFU_FRAME_COUNT) return;
-    ensure_tofu_buf();
-    if (!s_tofu_buf) return;
+    bool cache_hit = false;
+    uint8_t *buf = tofu_cache_slot((int)id, &cache_hit);
+    if (!buf) return;
 
     const tofu_sprite_frame_t *f = &g_tofu_frames[id];
     uint32_t px_count = (uint32_t)f->w * (uint32_t)f->h;
-    uint8_t *rgb_out = s_tofu_buf;
-    uint8_t *a_out = s_tofu_buf + px_count * 2u;
+    uint8_t *rgb_out = buf;
+    uint8_t *a_out = buf + px_count * 2u;
     const uint8_t *pal = f->palette;
     const uint8_t *in = f->rle;
     uint32_t in_pos = 0;
     uint32_t out_px = 0;
 
-    while (in_pos < f->rle_size && out_px < px_count) {
+    while (!cache_hit && in_pos < f->rle_size && out_px < px_count) {
         uint8_t ctrl = in[in_pos++];
         if (ctrl & 0x80u) {
             uint32_t count = (uint32_t)(ctrl & 0x7Fu) + 3u;
@@ -181,11 +210,12 @@ static void set_tofu_frame(tofu_frame_id_t id)
             const uint8_t *e = &pal[(uint32_t)idx * 3u];
             uint8_t lo = e[0], hi = e[1], al = e[2];
             if (out_px + count > px_count) count = px_count - out_px;
-            for (uint32_t k = 0; k < count; k++) {
-                uint32_t p = out_px++;
-                rgb_out[p * 2u + 0u] = lo;
-                rgb_out[p * 2u + 1u] = hi;
-                a_out[p] = al;
+            {
+                uint16_t px = (uint16_t)lo | ((uint16_t)hi << 8);
+                uint16_t *rgb16 = (uint16_t *)(rgb_out + out_px * 2u);
+                for (uint32_t k = 0; k < count; k++) rgb16[k] = px;
+                memset(a_out + out_px, al, count);
+                out_px += count;
             }
         } else {
             uint32_t count = (uint32_t)ctrl + 1u;
@@ -209,7 +239,7 @@ static void set_tofu_frame(tofu_frame_id_t id)
     s_tofu_dsc.header.h = f->h;
     s_tofu_dsc.header.stride = (uint32_t)f->w * 2u;
     s_tofu_dsc.data_size = px_count * 3u;
-    s_tofu_dsc.data = s_tofu_buf;
+    s_tofu_dsc.data = buf;
 
     s_last_frame = (int)id;
     lv_image_set_src(s_tofu, &s_tofu_dsc);
@@ -220,13 +250,15 @@ static tofu_frame_id_t select_tofu_frame(muse_mode_t mode, float now_s, float le
                                          bool petting, bool greeting)
 {
     if (petting) {
-        uint8_t kind = s_pet_kind % 3u;
-        if (kind == 0u) {
-            return (((int)(now_s * 6.0f)) & 1) ? TOFU_FRAME_HAPPY_1 : TOFU_FRAME_HAPPY_0;
-        } else if (kind == 1u) {
-            return TOFU_FRAME_KISS_0;
+        /* Shy/kiss play through their Canva frames (smooth, no hop). */
+        float dt = now_s - s_pet_start;
+        int step = (int)(dt * 5.0f);
+        if (s_pet_kind % 2u) {
+            static const tofu_frame_id_t kiss[] = {TOFU_FRAME_KISS_0, TOFU_FRAME_KISS_1, TOFU_FRAME_KISS_2, TOFU_FRAME_KISS_1};
+            return kiss[step < 0 ? 0 : step > 3 ? 3 : step];
         }
-        return TOFU_FRAME_SHY_0;
+        static const tofu_frame_id_t shy[] = {TOFU_FRAME_SHY_0, TOFU_FRAME_SHY_1, TOFU_FRAME_SHY_2, TOFU_FRAME_SHY_3, TOFU_FRAME_SHY_2, TOFU_FRAME_SHY_1};
+        return shy[step < 0 ? 0 : step > 5 ? 5 : step];
     }
 
     switch (mode) {
@@ -242,12 +274,11 @@ static tofu_frame_id_t select_tofu_frame(muse_mode_t mode, float now_s, float le
     }
 
     case MUSE_MODE_SPEAKING: {
-        /* Live audio-level lip-sync, with gentle fallback mouth motion for silent turns. */
+        /* Live audio-level lip-sync only: a silent turn (paced text, no
+         * sound) must not fake talking with fallback mouth motion. */
         float energy = level;
-        if (energy < 0.02f) {
-            energy = 0.25f + 0.25f * sinf(now_s * 9.5f);
-        }
-        if (energy >= 0.42f) return TOFU_FRAME_TALK_2;
+        if (energy >= 0.55f) return TOFU_FRAME_TALK_3;
+        if (energy >= 0.34f) return TOFU_FRAME_TALK_2;
         if (energy >= 0.14f) return TOFU_FRAME_TALK_1;
         return TOFU_FRAME_TALK_0;
     }
@@ -258,8 +289,14 @@ static tofu_frame_id_t select_tofu_frame(muse_mode_t mode, float now_s, float le
     default: {
         if (greeting) {
             float dt = now_s - s_greet_start;
-            if (dt < 0.7f) return TOFU_FRAME_WAKE_0;
-            return (((int)(dt * 5.0f)) & 1) ? TOFU_FRAME_WAVE_1 : TOFU_FRAME_WAVE_0;
+            if (dt < 0.7f) {
+                static const tofu_frame_id_t wake[] = {TOFU_FRAME_WAKE_0, TOFU_FRAME_WAKE_1, TOFU_FRAME_WAKE_2, TOFU_FRAME_WAKE_3};
+                int wi = (int)(dt * 6.0f); return wake[wi > 3 ? 3 : wi];
+            }
+            {
+                static const tofu_frame_id_t wave[] = {TOFU_FRAME_WAVE_0, TOFU_FRAME_WAVE_1, TOFU_FRAME_WAVE_2, TOFU_FRAME_WAVE_3, TOFU_FRAME_WAVE_2, TOFU_FRAME_WAVE_1};
+                return wave[((int)(dt * 6.0f)) % 6];
+            }
         }
         /* Natural blink every 4.4 s (half -> closed -> half over 0.24 s). */
         float phase = fmodf(now_s, 4.4f);
@@ -267,7 +304,10 @@ static tofu_frame_id_t select_tofu_frame(muse_mode_t mode, float now_s, float le
         if (phase > 4.16f && phase <= 4.22f) return TOFU_FRAME_BLINK_HALF;
         if (phase > 4.22f && phase <= 4.34f) return TOFU_FRAME_BLINK_CLOSED;
         if (phase > 4.34f) return TOFU_FRAME_BLINK_HALF;
-        return (((int)(now_s * 0.45f)) & 1) ? TOFU_FRAME_IDLE_1 : TOFU_FRAME_IDLE_0;
+        {
+            static const tofu_frame_id_t idle[] = {TOFU_FRAME_IDLE_0, TOFU_FRAME_IDLE_1, TOFU_FRAME_IDLE_2, TOFU_FRAME_IDLE_3, TOFU_FRAME_IDLE_2, TOFU_FRAME_IDLE_1};
+            return idle[((int)(now_s * 2.2f)) % 6];   /* gentle ping-pong sway */
+        }
     }
     }
 }
@@ -346,7 +386,7 @@ static uint32_t ring_color_for(muse_mode_t mode, bool working)
 static void on_tofu_clicked(lv_event_t *e)
 {
     (void)e;
-    muse_state_make_happy();
+    /* No make_happy: a touch is shy/kiss only, with no hop (Phase 2). */
     s_pet_start = -1.0f;   /* latched on next tick with current time */
 }
 
@@ -364,6 +404,15 @@ static void on_mute_clicked(lv_event_t *e)
     if (muse_state_mode(NULL) == MUSE_MODE_IDLE) {
         muse_state_set_hint(next ? "Speaker on" : "Muted");
     }
+}
+
+/* In-call mic mute: tap to stop sending mic audio (loud rooms), tap again
+ * to resume listening. Reply audio keeps playing either way. */
+static void on_mic_clicked(lv_event_t *e)
+{
+    (void)e;
+    (void)muse_voice_call_toggle_mic_mute();
+    s_last_mic_muted = -1;   /* restyle on the next tick */
 }
 
 static void style_pill_btn(lv_obj_t *btn, uint32_t bg, uint32_t border)
@@ -384,6 +433,10 @@ void muse_charm_ui_apply_theme(bool dark)
     lv_obj_set_style_border_color(s_top_pill, lv_color_hex(s_pal->pill_border), 0);
     lv_obj_set_style_text_color(s_status_lbl, lv_color_hex(s_pal->text), 0);
     lv_obj_set_style_text_color(s_batt_lbl, lv_color_hex(s_pal->text_dim), 0);
+    if (s_ping_lbl) {
+        lv_obj_set_style_bg_color(s_ping_lbl, lv_color_hex(s_pal->pill_bg), 0);
+        s_last_ping[0] = '\0';   /* recolour next tick */
+    }
 
     lv_obj_set_style_bg_color(s_cap_card, lv_color_hex(s_pal->pill_bg), 0);
     lv_obj_set_style_border_color(s_cap_card, lv_color_hex(s_pal->pill_border), 0);
@@ -400,6 +453,7 @@ void muse_charm_ui_apply_theme(bool dark)
                                     lv_color_hex(s_last_speaker ? s_pal->text : s_pal->mute_off_fg), 0);
     }
 
+    s_last_mic_muted = -1;   /* mic pill recolours next tick */
     s_last_mode = (muse_mode_t)-1;   /* force state colors refresh next tick */
 }
 
@@ -407,8 +461,20 @@ void muse_charm_ui_pet(float now_s)
 {
     s_pet_start = now_s;
     s_pet_until = now_s + 1.35f;
-    s_pet_kind = (uint8_t)((s_pet_kind + 1u) % 3u);
+    s_pet_kind = (uint8_t)((s_pet_kind + 1u) % 2u);   /* shy, kiss, shy, ... */
 }
+
+static void flashlight_set(bool on)
+{
+    s_flash_on = on;
+    if (s_flash_overlay) lv_obj_set_flag(s_flash_overlay, LV_OBJ_FLAG_HIDDEN, !on);
+    if (muse_board && muse_board->set_brightness) {
+        muse_board->set_brightness(on ? 100 : muse_settings_brightness());
+    }
+    if (on) muse_state_poke();   /* stay awake while lit */
+}
+static void on_flash_clicked(lv_event_t *e) { (void)e; flashlight_set(!s_flash_on); }
+static void on_chat_clicked(lv_event_t *e) { (void)e; muse_latest_reply_goto("chat"); }
 
 void muse_charm_ui_build(const muse_charm_cfg_t *cfg)
 {
@@ -426,7 +492,7 @@ void muse_charm_ui_build(const muse_charm_cfg_t *cfg)
     s_last_rev[0] = '\0';
     s_pet_start = 0;
     s_pet_until = 0;
-    s_pet_kind = 2; /* first tap cycles to 0 (joyful jump) */
+    s_pet_kind = 1; /* first tap cycles to 0 (shy), then kiss */
     s_greet_start = -1.0f;
 #if CONFIG_MUSE_TOFU_AVATAR
     s_last_frame = -1;
@@ -529,6 +595,21 @@ void muse_charm_ui_build(const muse_charm_cfg_t *cfg)
     lv_obj_set_style_text_color(s_batt_lbl, lv_color_hex(s_pal->text_dim), 0);
     lv_label_set_text(s_batt_lbl, "");
 
+    /* Wi-Fi ping (gateway) + signal, so slow replies can be blamed
+     * correctly: green fast, amber slow, red timeout/very slow. */
+    s_ping_lbl = lv_label_create(s_face);
+    lv_obj_set_style_text_font(s_ping_lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_ping_lbl, lv_color_hex(s_pal->text_dim), 0);
+    lv_obj_set_style_bg_color(s_ping_lbl, lv_color_hex(s_pal->pill_bg), 0);
+    lv_obj_set_style_bg_opa(s_ping_lbl, LV_OPA_80, 0);
+    lv_obj_set_style_radius(s_ping_lbl, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_hor(s_ping_lbl, 8, 0);
+    lv_obj_set_style_pad_ver(s_ping_lbl, 2, 0);
+    lv_obj_remove_flag(s_ping_lbl, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_align(s_ping_lbl, LV_ALIGN_TOP_MID, 0, 48);
+    lv_label_set_text(s_ping_lbl, "WiFi --ms");
+    s_last_ping[0] = '\0';
+
     /* Left floating Call / Live Voice button (cleanly clear of Tofu). */
     s_call_btn = lv_obj_create(s_face);
     lv_obj_remove_style_all(s_call_btn);
@@ -577,14 +658,14 @@ void muse_charm_ui_build(const muse_charm_cfg_t *cfg)
     lv_obj_remove_flag(s_cap_card, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_width(s_cap_card, CAPTION_CARD_W);
     lv_obj_set_height(s_cap_card, LV_SIZE_CONTENT);
-    lv_obj_set_style_max_height(s_cap_card, 84, 0);
+    lv_obj_set_style_max_height(s_cap_card, 92, 0);   /* a full 3-line page fits: no dots truncation */
     lv_obj_set_style_radius(s_cap_card, 18, 0);
     lv_obj_set_style_bg_color(s_cap_card, lv_color_hex(s_pal->pill_bg), 0);
     lv_obj_set_style_bg_opa(s_cap_card, LV_OPA_90, 0);
     lv_obj_set_style_border_width(s_cap_card, 1, 0);
     lv_obj_set_style_border_color(s_cap_card, lv_color_hex(s_pal->pill_border), 0);
     lv_obj_set_style_pad_hor(s_cap_card, 14, 0);
-    lv_obj_set_style_pad_ver(s_cap_card, 8, 0);
+    lv_obj_set_style_pad_ver(s_cap_card, 7, 0);
     lv_obj_align(s_cap_card, LV_ALIGN_BOTTOM_MID, 0, -48);
     lv_obj_add_flag(s_cap_card, LV_OBJ_FLAG_HIDDEN);
 
@@ -593,8 +674,8 @@ void muse_charm_ui_build(const muse_charm_cfg_t *cfg)
     lv_obj_set_style_text_font(s_cap_lbl, &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_color(s_cap_lbl, lv_color_hex(s_pal->text), 0);
     lv_obj_set_style_text_align(s_cap_lbl, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_line_space(s_cap_lbl, 3, 0);
-    lv_label_set_long_mode(s_cap_lbl, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_line_space(s_cap_lbl, 2, 0);
+    lv_label_set_long_mode(s_cap_lbl, LV_LABEL_LONG_MODE_WRAP);   /* wheel pages whole lines; never dots */
     lv_label_set_text(s_cap_lbl, "");
 
     s_rev_lbl = lv_label_create(s_face);
@@ -603,15 +684,98 @@ void muse_charm_ui_build(const muse_charm_cfg_t *cfg)
     lv_obj_remove_flag(s_rev_lbl, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_align(s_rev_lbl, LV_ALIGN_BOTTOM_MID, 0, -22);
     lv_obj_add_flag(s_rev_lbl, LV_OBJ_FLAG_HIDDEN);
+
+    /* Flashlight: tap the sun button for a full-white max-brightness screen,
+     * tap anywhere on the white to turn it off (brightness restored). */
+    s_flash_btn = lv_obj_create(s_face);
+    lv_obj_remove_style_all(s_flash_btn);
+    lv_obj_remove_flag(s_flash_btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(s_flash_btn, 44, 44);
+    lv_obj_set_style_radius(s_flash_btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_flash_btn, lv_color_hex(s_pal->btn_bg), 0);
+    lv_obj_set_style_bg_opa(s_flash_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_flash_btn, 2, 0);
+    lv_obj_set_style_border_color(s_flash_btn, lv_color_hex(s_pal->pill_border), 0);
+    lv_obj_set_ext_click_area(s_flash_btn, 12);
+    lv_obj_align(s_flash_btn, LV_ALIGN_CENTER, 118, 92);
+    lv_obj_add_event_cb(s_flash_btn, on_flash_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *flash_lbl = lv_label_create(s_flash_btn);
+    lv_obj_set_style_text_font(flash_lbl, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(flash_lbl, lv_color_hex(s_pal->text), 0);
+    lv_label_set_text(flash_lbl, LV_SYMBOL_EYE_OPEN);
+    lv_obj_center(flash_lbl);
+
+    /* CHAT: clearly visible entry to the live main-chat page (it used to be
+     * only the renamed History tile, four swipes left of the face). */
+    lv_obj_t *chat_btn = lv_obj_create(s_face);
+    lv_obj_remove_style_all(chat_btn);
+    lv_obj_remove_flag(chat_btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(chat_btn, 84, 44);
+    lv_obj_set_style_radius(chat_btn, 22, 0);
+    lv_obj_set_style_bg_color(chat_btn, lv_color_hex(0xa77dff), 0);
+    lv_obj_set_style_bg_opa(chat_btn, LV_OPA_COVER, 0);
+    lv_obj_set_ext_click_area(chat_btn, 12);
+    lv_obj_align(chat_btn, LV_ALIGN_CENTER, -108, 92);
+    lv_obj_add_event_cb(chat_btn, on_chat_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *chat_lbl = lv_label_create(chat_btn);
+    lv_obj_set_style_text_font(chat_lbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(chat_lbl, lv_color_white(), 0);
+    lv_label_set_text(chat_lbl, "CHAT");
+    lv_obj_center(chat_lbl);
+
+    /* In-call mic mute pill: only visible during a hands-free call, so it
+     * never competes with the speaker-mute button outside one. Red and
+     * labelled "Mic muted" while muted; tap again to unmute. */
+    s_mic_btn = lv_obj_create(s_face);
+    lv_obj_remove_style_all(s_mic_btn);
+    lv_obj_remove_flag(s_mic_btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(s_mic_btn, 124, 44);
+    lv_obj_set_style_radius(s_mic_btn, 22, 0);
+    lv_obj_set_style_bg_color(s_mic_btn, lv_color_hex(s_pal->btn_bg), 0);
+    lv_obj_set_style_bg_opa(s_mic_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_mic_btn, 2, 0);
+    lv_obj_set_style_border_color(s_mic_btn, lv_color_hex(s_pal->pill_border), 0);
+    lv_obj_set_ext_click_area(s_mic_btn, 12);
+    lv_obj_align(s_mic_btn, LV_ALIGN_CENTER, 0, -122);
+    lv_obj_add_event_cb(s_mic_btn, on_mic_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(s_mic_btn, LV_OBJ_FLAG_HIDDEN);
+    s_mic_lbl = lv_label_create(s_mic_btn);
+    lv_obj_set_style_text_font(s_mic_lbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(s_mic_lbl, lv_color_hex(s_pal->text), 0);
+    lv_label_set_text(s_mic_lbl, "Mute mic");
+    lv_obj_center(s_mic_lbl);
+    s_last_mic_muted = -1;
+
+    s_flash_overlay = lv_obj_create(s_face);
+    lv_obj_remove_style_all(s_flash_overlay);
+    lv_obj_set_size(s_flash_overlay, s_w, s_h);
+    lv_obj_center(s_flash_overlay);
+    lv_obj_set_style_bg_color(s_flash_overlay, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(s_flash_overlay, LV_OPA_COVER, 0);
+    lv_obj_add_event_cb(s_flash_overlay, on_flash_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(s_flash_overlay, LV_OBJ_FLAG_HIDDEN);
+    s_flash_on = false;
+}
+
+/* Integer sine: sin(now_s * milli/1000) * 256, 64-entry table. */
+static int sin_q8(float now_s, int milli)
+{
+    static const int8_t tab[16] = {0,25,50,74,98,120,141,160,177,192,204,213,221,226,230,231};
+    int phase = (int)(now_s * (float)milli * 0.010186f) & 63;  /* turns*64 approx */
+    int q = phase >> 4, r = phase & 15;
+    int v = (q & 1) ? tab[15 - r] : tab[r];
+    return ((q & 2) ? -v : v) * 256 / 231;
 }
 
 void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
                         bool in_call, bool working, const char *caption,
                         const char *review_pos, bool wifi_ok, int battery_pct,
                         bool usb_power, bool charging, bool speaker_on,
-                        bool paired, const char *ble_name)
+                        bool paired, const char *ble_name,
+                        int wifi_ping_ms, int wifi_rssi)
 {
     if (!s_face) return;
+    if (s_flash_on) muse_state_poke();
 
     if (s_greet_start < 0.0f) {
         s_greet_start = now_s;
@@ -629,16 +793,22 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
 
     /* Bezel halo: gentle full ring when idle, spinning pastel arc when thinking,
      * audio-reactive progress ring when listening/speaking. */
-    if (mode == MUSE_MODE_THINKING) {
-        int a0 = (int)(now_s * 240.0f) % 360;
-        lv_arc_set_angles(s_halo, a0, a0 + 84);
-    } else if (mode == MUSE_MODE_LISTENING || mode == MUSE_MODE_SPEAKING) {
-        int span = 120 + (int)(level * 240.0f);
-        if (span > 360) span = 360;
-        int half = span / 2;
-        lv_arc_set_angles(s_halo, 360 - half, half);
-    } else {
-        lv_arc_set_angles(s_halo, 0, 360);
+    {
+        static int s_halo_a0 = -1, s_halo_a1 = -1;
+        int a0 = 0, a1 = 360;
+        if (mode == MUSE_MODE_THINKING) {
+            a0 = ((int)(now_s * 240.0f) / 6 * 6) % 360;  /* 6-degree steps: fewer dirty rects */
+            a1 = a0 + 84;
+        } else if (mode == MUSE_MODE_LISTENING || mode == MUSE_MODE_SPEAKING) {
+            int span = 120 + (int)(level * 240.0f);
+            if (span > 360) span = 360;
+            span = span / 8 * 8;
+            a0 = 360 - span / 2; a1 = span / 2;
+        }
+        if (a0 != s_halo_a0 || a1 != s_halo_a1) {
+            s_halo_a0 = a0; s_halo_a1 = a1;
+            lv_arc_set_angles(s_halo, a0, a1);
+        }
     }
 
     /* Animate Tofu's pose & pastel aura disc. */
@@ -650,29 +820,25 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
         ty -= 3 + (int)(level * 4.0f);
         aura_d = s_aura_base_d + 8 + (int)(level * 26.0f);
     } else if (mode == MUSE_MODE_THINKING) {
-        tx = (int)lroundf(sinf(now_s * 2.2f) * 2.0f);
-        ty -= (int)lroundf((sinf(now_s * 2.0f) + 1.0f) * 2.0f);
-        aura_d = s_aura_base_d + (int)lroundf(sinf(now_s * 2.6f) * 8.0f);
+        tx = sin_q8(now_s, 2200) * 2 / 256;
+        ty -= (sin_q8(now_s, 2000) + 256) * 2 / 256;
+        aura_d = s_aura_base_d + sin_q8(now_s, 2600) * 8 / 256;
     } else if (mode == MUSE_MODE_SPEAKING) {
-        ty -= (int)lroundf(level * 6.0f + fabsf(sinf(now_s * 5.0f)) * 1.5f);
+        int sn = sin_q8(now_s, 5000); if (sn < 0) sn = -sn;
+        ty -= (int)(level * 6.0f) + sn * 3 / 512;
         aura_d = s_aura_base_d + 6 + (int)(level * 22.0f);
     } else {
-        /* Gentle breathing float while idle. */
-        ty += (int)lroundf(sinf(now_s * 2.1f) * 2.5f);
-        aura_d = s_aura_base_d + (int)lroundf(sinf(now_s * 2.1f) * 4.0f);
+        int sn = sin_q8(now_s, 2100);
+        ty += sn * 5 / 512;
+        aura_d = s_aura_base_d + sn * 4 / 256;
     }
 
-    /* Cute tap/pet bounce while Tofu performs her animated reaction pose. */
-    bool petting = (s_pet_until > now_s) || (happy > 0.05f);
+    /* Touch reaction (shy/kiss) in place: no hop, and a happy state from a
+     * finished turn never poses as a touch. Gentle breathing above stays. */
+    (void)happy;
+    bool petting = s_pet_until > now_s;
     bool greeting = (mode == MUSE_MODE_IDLE) && (now_s - s_greet_start >= 0.0f)
                     && (now_s - s_greet_start < 2.2f);
-    if (s_pet_until > now_s) {
-        float u = (now_s - s_pet_start) / 1.35f;
-        if (u < 0.0f) u = 0.0f;
-        if (u > 1.0f) u = 1.0f;
-        float hop = sinf(u * 3.1415926f * 2.0f) * (1.0f - u);
-        ty -= (int)lroundf(fabsf(hop) * 8.0f);
-    }
 
 #if CONFIG_MUSE_TOFU_AVATAR
     tofu_frame_id_t frame = select_tofu_frame(mode, now_s, level, petting, greeting);
@@ -682,6 +848,19 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
     (void)greeting;
 #endif
 
+    /* Smooth motion: ease position/aura toward targets instead of snapping
+     * with the audio level (level itself is EMA-smoothed first). */
+    {
+        static float s_level_smooth, s_tx_f, s_ty_f, s_aura_f;
+        static bool s_smooth_init;
+        if (!s_smooth_init) { s_tx_f = tx; s_ty_f = ty; s_aura_f = aura_d; s_smooth_init = true; }
+        s_level_smooth += (level - s_level_smooth) * 0.25f;
+        (void)s_level_smooth;
+        s_tx_f += (tx - s_tx_f) * 0.35f;
+        s_ty_f += (ty - s_ty_f) * 0.35f;
+        s_aura_f += (aura_d - s_aura_f) * 0.25f;
+        tx = (int)lroundf(s_tx_f); ty = (int)lroundf(s_ty_f); aura_d = (int)lroundf(s_aura_f);
+    }
     if (tx != s_last_tofu_x || ty != s_last_tofu_y) {
         s_last_tofu_x = tx;
         s_last_tofu_y = ty;
@@ -694,11 +873,16 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
 
     /* Thinking sparkles beside Tofu's head. */
     bool show_dots = (mode == MUSE_MODE_THINKING);
-    for (int i = 0; i < 3; i++) {
-        lv_obj_set_flag(s_dots[i], LV_OBJ_FLAG_HIDDEN, !show_dots);
-        if (show_dots) {
-            int dy = (int)lroundf(sinf(now_s * 5.2f - (float)i * 0.9f) * 6.0f);
-            lv_obj_align(s_dots[i], LV_ALIGN_CENTER, 58 + i * 15, -104 + dy);
+    {
+        static bool s_dots_shown;
+        static int s_dot_dy[3] = {999, 999, 999};
+        if (show_dots != s_dots_shown) {
+            s_dots_shown = show_dots;
+            for (int i = 0; i < 3; i++) lv_obj_set_flag(s_dots[i], LV_OBJ_FLAG_HIDDEN, !show_dots);
+        }
+        if (show_dots) for (int i = 0; i < 3; i++) {
+            int dy = sin_q8(now_s - (float)i * 0.173f, 5200) * 6 / 256;
+            if (dy != s_dot_dy[i]) { s_dot_dy[i] = dy; lv_obj_align(s_dots[i], LV_ALIGN_CENTER, 58 + i * 15, -104 + dy); }
         }
     }
 
@@ -721,11 +905,35 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
         lv_label_set_text(s_mute_lbl, speaker_on ? LV_SYMBOL_VOLUME_MAX : LV_SYMBOL_MUTE);
     }
 
+    /* In-call mic mute pill: visible only in a hands-free call (in_call
+     * already excludes PTT turns), red while the mic is muted. */
+    bool mic_muted = in_call && muse_voice_call_mic_muted();
+    if (s_mic_btn) {
+        lv_obj_set_flag(s_mic_btn, LV_OBJ_FLAG_HIDDEN, !in_call);
+        if ((int)mic_muted != s_last_mic_muted) {
+            s_last_mic_muted = (int)mic_muted;
+            style_pill_btn(s_mic_btn, mic_muted ? s_pal->call_live_bg : s_pal->btn_bg,
+                           mic_muted ? s_pal->call_live_bg : s_pal->pill_border);
+            lv_obj_set_style_text_color(s_mic_lbl,
+                                        lv_color_hex(mic_muted ? s_pal->call_live_fg : s_pal->text), 0);
+            lv_label_set_text(s_mic_lbl, mic_muted ? "Mic muted" : "Mute mic");
+            lv_obj_center(s_mic_lbl);
+        }
+    }
+
     /* Top status pill: Wi-Fi dot + state label + battery. */
-    lv_obj_set_style_bg_color(s_wifi_dot, lv_color_hex(wifi_ok ? 0x4BD4A0 : 0xF48A6B), 0);
+    {
+        static int s_wifi_dot_state = -1;
+        if ((int)wifi_ok != s_wifi_dot_state) {
+            s_wifi_dot_state = wifi_ok;
+            lv_obj_set_style_bg_color(s_wifi_dot, lv_color_hex(wifi_ok ? 0x4BD4A0 : 0xF48A6B), 0);
+        }
+    }
     const char *st = "Tofu";
     if (!paired && ble_name && ble_name[0]) {
         st = ble_name;
+    } else if (mic_muted && mode == MUSE_MODE_LISTENING) {
+        st = "Mic muted";
     } else if (mode == MUSE_MODE_LISTENING) {
         st = "Listening";
     } else if (mode == MUSE_MODE_THINKING) {
@@ -754,13 +962,38 @@ void muse_charm_ui_tick(muse_mode_t mode, float now_s, float level, float happy,
         lv_obj_set_flag(s_batt_lbl, LV_OBJ_FLAG_HIDDEN, bbuf[0] == '\0');
     }
 
+    if (s_ping_lbl) {
+        static int s_ping_key[3] = {999, 999, 999};
+        if (s_ping_key[0] == wifi_ok && s_ping_key[1] == wifi_ping_ms && s_ping_key[2] == wifi_rssi) goto ping_done;
+        s_ping_key[0] = wifi_ok; s_ping_key[1] = wifi_ping_ms; s_ping_key[2] = wifi_rssi;
+        char pbuf[40];
+        if (!wifi_ok) snprintf(pbuf, sizeof(pbuf), "WiFi off");
+        else if (wifi_ping_ms == -1) snprintf(pbuf, sizeof(pbuf), "WiFi timeout %ddBm", wifi_rssi);
+        else if (wifi_ping_ms < 0) snprintf(pbuf, sizeof(pbuf), "WiFi --ms %ddBm", wifi_rssi);
+        else snprintf(pbuf, sizeof(pbuf), "WiFi %dms %ddBm", wifi_ping_ms, wifi_rssi);
+        if (strcmp(pbuf, s_last_ping) != 0) {
+            strlcpy(s_last_ping, pbuf, sizeof(s_last_ping));
+            lv_label_set_text(s_ping_lbl, s_last_ping);
+            lv_obj_align(s_ping_lbl, LV_ALIGN_TOP_MID, 0, 48);
+            uint32_t col = !wifi_ok || wifi_ping_ms == -1 || wifi_ping_ms >= 200 ? 0xD6455D :
+                           wifi_ping_ms >= 80 ? 0xD98A00 : 0x1E9E6A;
+            if (wifi_ok && wifi_ping_ms < -1) col = s_pal->text_dim;
+            lv_obj_set_style_text_color(s_ping_lbl, lv_color_hex(col), 0);
+        }
+        ping_done:;
+    }
+
     /* Clean translucent lower caption card. */
-    char clean_cap[MUSE_CAPTION_MAX];
-    sanitize_caption(caption, clean_cap, sizeof(clean_cap));
-    if (strcmp(clean_cap, s_last_caption) != 0) {
+    static char s_last_raw_cap[MUSE_CAPTION_MAX];
+    if (strcmp(caption ? caption : "", s_last_raw_cap) != 0) {
+        strlcpy(s_last_raw_cap, caption ? caption : "", sizeof(s_last_raw_cap));
+        char clean_cap[MUSE_CAPTION_MAX];
+        sanitize_caption(caption, clean_cap, sizeof(clean_cap));
+        if (strcmp(clean_cap, s_last_caption) != 0) {
         strlcpy(s_last_caption, clean_cap, sizeof(s_last_caption));
-        lv_label_set_text(s_cap_lbl, s_last_caption);
-        lv_obj_set_flag(s_cap_card, LV_OBJ_FLAG_HIDDEN, s_last_caption[0] == '\0');
+            lv_label_set_text(s_cap_lbl, s_last_caption);
+            lv_obj_set_flag(s_cap_card, LV_OBJ_FLAG_HIDDEN, s_last_caption[0] == '\0');
+        }
     }
 
     const char *rev = review_pos ? review_pos : "";

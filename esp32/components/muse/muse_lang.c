@@ -297,6 +297,8 @@ static const muse_lang_entry_t MESSAGES[] = {
     { "Connecting to Muse...", "CONECTANDO AO MUSE..." },
     { "Hanging up...", "DESLIGANDO..." },
     { "Hold yellow to talk", "SEGURE O AMARELO PARA FALAR" },
+    { "Hold wheel to talk", "SEGURE A RODA PARA FALAR" },
+    { "Live call - tap Call to end", "CHAMADA - TOQUE P/ ENCERRAR" },
     { "In a call, press to hang up", "EM CHAMADA - APERTE P/ DESLIGAR" },
     /* Buttons and power */
     { "Speaker on", "ALTO-FALANTE LIGADO" },
@@ -498,6 +500,7 @@ static const muse_lang_entry_t MENU[] = {
     { "Waiting for pairing", "Aguardando pareamento" },
     { "Voice notes", "Mensagens de voz" },
     { "Off: hold yellow to talk live, release to listen; blue ends the call. On: hold yellow to send a voice note. Applies to the next call.", "Desligado: segure o amarelo para falar ao vivo, solte para ouvir; o azul encerra a chamada. Ligado: segure o amarelo para mandar uma mensagem de voz. Vale a partir da próxima chamada." },
+    { "Hold the wheel to record a voice note; release to send it. Tap Call for a hands-free live call, tap Call again to end it. Press the wheel while Muse speaks to interrupt.", "Segure a roda para gravar uma mensagem de voz; solte para enviar. Toque em Ligar para uma chamada ao vivo sem as mãos, toque de novo para encerrar. Aperte a roda enquanto o Muse fala para interromper." },
     { "Mic level", "Nível do mic" },
     { "Talk at arm's length: the bar should reach green (-30 to -15 dBFS) without going orange.", "Fale a um braço de distância: a barra deve chegar ao verde (-30 a -15 dBFS) sem passar para o laranja." },
     { LV_SYMBOL_EYE_CLOSE "  Sleep now", LV_SYMBOL_EYE_CLOSE "  Apagar agora" },

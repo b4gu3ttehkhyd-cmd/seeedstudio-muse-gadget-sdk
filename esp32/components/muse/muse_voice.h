@@ -54,7 +54,25 @@ bool muse_voice_in_call(void);
  * (it holds a lit panel until it ends; it never wakes a dark one). Any task. */
 bool muse_voice_reply_holds_panel(void);
 bool muse_voice_ptt_call(void);
+/* In-call mic mute (hands-free call only): muted mic audio is not sent,
+ * so loud surroundings cannot hold endpointing open; reply audio still
+ * plays. Push-to-interrupt is unchanged. Resets at every call start/end,
+ * so the next call always starts unmuted. Any task. */
+bool muse_voice_call_mic_muted(void);
+bool muse_voice_call_toggle_mic_mute(void);   /* returns the new state */
 bool muse_voice_ptt_enabled(void);   /* next press, not the current call */
+/* Send a gallery photo to Muse as its own turn (malloc'd base64 JPEG,
+ * ownership taken). Queued for the voice task; the reply plays like a
+ * voice note's. Any task. */
+void muse_voice_send_photo(char *jpeg_base64);
+/* Notes-page record: stream chunks to Muse, quiet; transcribe only after Stop. */
+void muse_voice_notes_record(bool on);
+bool muse_voice_notes_recording(void);   /* Notes record active (UI button sync) */
+/* Pause/resume a Notes record: paused audio is discarded (not captured,
+ * not sent), the timer freezes, the same note/stream stays open, and
+ * Stop & send still sends one whole record. Any task. */
+void muse_voice_notes_pause(bool paused);
+bool muse_voice_notes_paused(void);
 const char *muse_voice_call_label(void);   /* NULL outside a PTT call */
 const char *muse_voice_call_hint(void);    /* yellow button, NULL outside PTT */
 /* Bounded best effort before software poweroff; suppresses new calls until
@@ -76,6 +94,7 @@ float muse_voice_monitor_db(void);
 
 /* Plays a short chirp at the current volume (when idle). */
 void muse_voice_request_chirp(void);
+void muse_voice_request_ding(void);   /* preview the ding at its slider volume */
 
 /* Runs muse_audio_loopback_test() at the current volume (when idle); results go to the log. */
 void muse_voice_request_loopback(void);

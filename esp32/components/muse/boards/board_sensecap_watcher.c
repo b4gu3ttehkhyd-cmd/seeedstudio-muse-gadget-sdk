@@ -337,21 +337,37 @@ static esp_err_t adc_open(void)
     return ESP_OK;
 }
 
-/* The divider's eight-sample average in battery mV (62k/20k); 0 without calibration. */
+/* Battery mV (62k/20k), smoothed: median-of-8 kills ADC spikes, then an EMA
+ * across the 2 s readings stops the % jumping up/down with load (Wi-Fi TX,
+ * speaker, backlight sag the cell). 0 without calibration. */
 static int battery_mv(void)
 {
     if (!s_cali) {
         return 0;
     }
-    int sum = 0;
+    int v[8];
     for (int i = 0; i < 8; i++) {
         int raw, mv;
         if (adc_oneshot_read(s_adc, BATT_ADC, &raw) != ESP_OK || adc_cali_raw_to_voltage(s_cali, raw, &mv) != ESP_OK) {
             return 0;
         }
-        sum += mv;
+        v[i] = mv;
     }
-    return sum / 8 * 82 / 20;
+    for (int i = 1; i < 8; i++) {   /* insertion sort, median below */
+        int x = v[i], j = i - 1;
+        while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j--; }
+        v[j + 1] = x;
+    }
+    int now_mv = (v[3] + v[4]) / 2 * 82 / 20;
+    static int s_filtered_mv;
+    if (!s_filtered_mv) {
+        s_filtered_mv = now_mv;
+    } else {
+        int step = (now_mv - s_filtered_mv) / 16;   /* EMA alpha 1/16 (~32 s) */
+        if (step == 0 && now_mv != s_filtered_mv) step = now_mv > s_filtered_mv ? 1 : -1;
+        s_filtered_mv += step;
+    }
+    return s_filtered_mv;
 }
 
 /*
@@ -889,10 +905,10 @@ static void display_pause(bool pause)
         pcnt_unit_stop(s_knob);
         pcnt_unit_disable(s_knob);
         s_wheel_moved = false;
-        for (int i = 0; i < 2; i++) {
-            gpio_wakeup_enable(lines[i], gpio_get_level(lines[i]) ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
-            gpio_intr_enable(lines[i]);
-        }
+        /* Press-only wake: the knob lines are NOT armed, so rolling the
+         * wheel neither wakes the chip nor the screen. The wheel press
+         * (expander EXP_INT, wait_buttons) still wakes. */
+        (void)lines;
         esp_sleep_enable_gpio_wakeup();
     } else {
         esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
@@ -1062,8 +1078,7 @@ static unsigned poll_wheel_turn(void)
         if (!s_wheel_moved) return 0;
         s_wheel_moved = false;
         moved = 0;
-        /* PCNT stops during sleep; the first edge opens the first page. */
-        return MUSE_BTN_REVIEW_NEXT;
+        return 0;   /* press-only wake: a roll in sleep is dropped */
     } else if (pcnt_unit_get_count(s_knob, &n) == ESP_OK && n) {
         pcnt_unit_clear_count(s_knob);
     }
@@ -1126,7 +1141,36 @@ static esp_err_t read_power(muse_power_t *out)
     ESP_RETURN_ON_FALSE(v > 0, ESP_FAIL, TAG, "adc read");
     out->battery_mv = v;
     int pct = (-v * v + 9016 * v - 19189000) / 10000;
-    out->battery_pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
+    pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
+    /* Displayed % hysteresis: load sag/recovery must not bounce it
+     * 80 -> 81 -> 80. Off charge it only ever goes down, one point at a
+     * time after the lower reading holds; it only goes up while actually
+     * charging, likewise sustained. A big sustained gap (long sleep or
+     * charge) may step faster, still never in the wrong direction. */
+    static int s_shown_pct = -1, s_candidate_dir, s_candidate_count;
+    if (s_shown_pct < 0) {
+        s_shown_pct = pct;
+    } else {
+        int dir = pct > s_shown_pct ? 1 : pct < s_shown_pct ? -1 : 0;
+        if (dir > 0 && !out->charging) dir = 0;   /* monotonic discharge */
+        if (!dir) {
+            s_candidate_dir = 0;
+            s_candidate_count = 0;
+        } else {
+            if (dir == s_candidate_dir) s_candidate_count++;
+            else { s_candidate_dir = dir; s_candidate_count = 1; }
+            int need = dir > 0 ? 3 : 5;
+            if (s_candidate_count >= need) {
+                int gap = pct > s_shown_pct ? pct - s_shown_pct : s_shown_pct - pct;
+                int step = gap >= 4 ? 2 : 1;
+                s_shown_pct += dir * step;
+                if ((dir > 0 && s_shown_pct > pct) || (dir < 0 && s_shown_pct < pct))
+                    s_shown_pct = pct;
+                s_candidate_count = 0;
+            }
+        }
+    }
+    out->battery_pct = s_shown_pct;
     return ESP_OK;
 }
 
@@ -2016,7 +2060,7 @@ static const muse_board_t s_board = {
     .aux_button = "wheel",
     /* Hold to talk, click to sleep/wake, turn to review the latest reply. */
     .talk_hint = { LV_ALIGN_CENTER, 100, -143 },    /* 55 degrees above 3 o'clock */
-    .frame_ms = 40,
+    .frame_ms = 33,
     .init = init,
     .display_start = display_start,
     .display_lock = display_lock,
@@ -2032,6 +2076,10 @@ static const muse_board_t s_board = {
     .panel_stack_free = muse_lcd_bands_stack_free,
     .frame_x_align = 4,
     .audio_init = audio_init,
+    /* Phase 2: replies/sounds through the speech makeup chain (muse_spk_dsp,
+     * Watcher-safe defaults + limiter ceiling there); raw codec volume alone
+     * was too quiet at max. Tune on device with >spk.dsp. */
+    .speaker_speech_chain = true,
     /* set_mic_gain's 100 (ES7243E / ES7243): the tuned gain, 30 dB, until this board's
      * 30 cm speech clip check is measured; then raised to the measured ceiling. */
     .mic_gain_speech_max_db = MUSE_MIC_GAIN_TUNED,

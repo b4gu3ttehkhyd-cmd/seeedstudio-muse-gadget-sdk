@@ -376,10 +376,14 @@ static void unit_lifecycle(void)
     /* speech_started flushes playback; the call goes on. */
     assert(feed(&c, "{\"type\":\"input_audio_buffer.speech_started\",\"event_id\":\"e\",\"item_id\":\"i\"}", now) ==
            MUSE_VC_ACT_FLUSH);
-    /* A stop from Muse ends it gracefully, with the end-call, once. */
+    /* Only the caller ends a hands-free call: a stop Muse sends on its own
+     * is ignored; after the caller says "end the call" it ends gracefully. */
     const char *stop = "{\"type\":\"conversation.item.added\",\"event_id\":\"evt_0\",\"item\":{\"id\":\"item_0\","
                        "\"type\":\"session_control\",\"role\":\"assistant\",\"status\":\"completed\","
                        "\"call_id\":\"some-control-id\",\"name\":\"stop\",\"arguments\":\"{}\"}}";
+    assert(feed(&c, stop, now) == 0 && c.state == MUSE_VC_LIVE);
+    assert(feed(&c, "{\"type\":\"conversation.item.input_audio_transcription.completed\","
+                    "\"transcript\":\"end the call\"}", now) == 0);
     uint32_t acts = feed(&c, stop, now);
     assert(acts == MUSE_VC_ACT_END_CALL && c.reason == MUSE_VC_END_STOP && c.media_open);
     assert(feed(&c, stop, now) == 0);   /* a repeat is ignored */

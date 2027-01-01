@@ -307,9 +307,10 @@ static lv_obj_t *s_ble_sw, *s_ble_status;
 /* Sound page. */
 #if (CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY || CONFIG_MUSE_BOARD_SENSECAP_WATCHER) && CONFIG_MUSE_REALTIME_VOICE
 static lv_obj_t *s_notes_sw;
+static lv_obj_t *s_barge_sw;
 #endif
 static lv_obj_t *s_spk_mute;   /* the muted-speaker icon on the Speaker row while speaker_volume is 0 */
-static lv_obj_t *s_spk_sw, *s_vol_val, *s_vol_sl, *s_gain_val, *s_gain_sl, *s_bright_val, *s_bright_sl, *s_mic_bar, *s_mic_val;
+static lv_obj_t *s_spk_sw, *s_vol_val, *s_vol_sl, *s_ding_val, *s_ding_sl, *s_gain_val, *s_gain_sl, *s_bright_val, *s_bright_sl, *s_mic_bar, *s_mic_val;
 static lv_obj_t *s_text_val, *s_text_sl;
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 static lv_obj_t *s_wake_sw;
@@ -934,6 +935,10 @@ __attribute__((weak)) void muse_settings_ui_restart(void)
 {
     muse_restart_soon(MUSE_RESTART_CONSOLE);   /* a planned restart, marked as one, off LVGL's stack */
 }
+
+__attribute__((weak)) bool muse_settings_ui_update_start(void) { return false; }
+__attribute__((weak)) const char *muse_settings_ui_update_status(void) { return ""; }
+__attribute__((weak)) bool muse_settings_ui_gallery_persisted(void) { return true; }
 
 /* ---------- navigation ---------- */
 
@@ -1855,6 +1860,11 @@ static void on_notes_sw(lv_event_t *e)
 {
     muse_settings_set_voice_notes(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
+
+static void on_barge_sw(lv_event_t *e)
+{
+    muse_settings_set_voice_barge(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
 #endif
 
 #if CONFIG_MUSE_WAKEWORD_ENABLE
@@ -1882,6 +1892,16 @@ static void on_volume(lv_event_t *e)
         muse_voice_request_chirp();
     } else {
         muse_audio_set_volume(v);
+    }
+}
+
+static void on_ding_volume(lv_event_t *e)
+{
+    int v = lv_slider_get_value(s_ding_sl);
+    set_val(s_ding_val, "%d%%", v);
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+        muse_settings_set_ding_volume(v);   /* persisted, separate from voice */
+        muse_voice_request_ding();
     }
 }
 
@@ -1952,8 +1972,10 @@ static void build_sound_page(lv_obj_t *tile)
     s_sound = page(tile, "Sound", true, &list);
 #if (CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY || CONFIG_MUSE_BOARD_SENSECAP_WATCHER) && CONFIG_MUSE_REALTIME_VOICE
     s_notes_sw = switch_row(list, "Voice notes", muse_settings_voice_notes(), on_notes_sw);
+    s_barge_sw = switch_row(list, "Interrupt by talking", muse_settings_voice_barge(), on_barge_sw);
+    note(list, "Off: Muse won't hear other people while speaking; press the wheel to interrupt. On: talking interrupts her.");
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
-    note(list, "Off: hold wheel to talk live, release to listen; tap Call or click wheel to end. On: hold wheel to send a text voice note. Applies to the next call.");
+    note(list, "Hold the wheel to talk, release to hear Muse reply. Tap Call for a hands-free live call, tap Call again to end it. Press the wheel while Muse speaks to interrupt.");
 #else
     note(list, "Off: hold yellow to talk live, release to listen; blue ends the call. On: hold yellow to send a voice note. Applies to the next call.");
 #endif
@@ -1978,7 +2000,8 @@ static void build_sound_page(lv_obj_t *tile)
         lv_obj_move_to_index(s_spk_mute, lv_obj_get_index(s_spk_sw));
         lv_obj_set_flag(s_spk_mute, LV_OBJ_FLAG_HIDDEN,
                         !muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume()));
-        s_vol_sl = slider(list, "Volume", 0, 100, muse_settings_volume(), &s_vol_val, on_volume);
+        s_vol_sl = slider(list, "Voice volume", 0, 100, muse_settings_volume(), &s_vol_val, on_volume);
+        s_ding_sl = slider(list, "Ding volume", 0, 100, muse_settings_ding_volume(), &s_ding_val, on_ding_volume);
     }
     s_gain_sl = slider(list, "Mic gain", 0, MUSE_MIC_GAIN_MAX / 3, muse_settings_mic_gain() / 3, &s_gain_val, on_gain);
 
@@ -2011,6 +2034,7 @@ static void build_sound_page(lv_obj_t *tile)
     note(list, "Holding the talk button also takes a photo, which goes to Muse with your voice note.");
 #endif
     if (s_vol_val) set_val(s_vol_val, "%d%%", muse_settings_volume());
+    if (s_ding_val) set_val(s_ding_val, "%d%%", muse_settings_ding_volume());
     set_val(s_gain_val, "%d dB", muse_settings_mic_gain() / 3 * 3);
 }
 
@@ -2418,12 +2442,28 @@ static void build_pass_lock_page(lv_obj_t *tile)
 /* ---------- About ---------- */
 
 static lv_obj_t *s_about_fw, *s_about_id, *s_about_model, *s_about_note;
+static lv_obj_t *s_update_note;
+static bool s_update_armed;   /* gallery not on flash: first tap warns, second updates */
 static const char *about_hint(void)
 {
     return muse_settings_developer() ? "Muse Gadgets. Developer mode is on." : "Muse Gadgets. Tap FW five times for developer mode.";
 }
 
 static void on_about_fw(lv_event_t *e);
+
+static void on_check_update(lv_event_t *e)
+{
+    (void)e;
+    if (!muse_settings_ui_gallery_persisted() && !s_update_armed) {
+        s_update_armed = true;
+        set_text(s_update_note, "Gallery photos are not saved to flash yet and would be lost. Tap again to update anyway.");
+        return;
+    }
+    s_update_armed = false;
+    set_text(s_update_note, muse_settings_ui_update_start()
+                                ? "Checking for update... keep Wi-Fi on. The board restarts if one installs."
+                                : "Update couldn't start. Check Wi-Fi and try again.");
+}
 
 static void build_about_page(lv_obj_t *tile)
 {
@@ -2435,6 +2475,11 @@ static void build_about_page(lv_obj_t *tile)
     lv_obj_add_event_cb(lv_obj_get_parent(s_about_fw), on_about_fw, LV_EVENT_CLICKED, NULL);
     s_about_id = info_row(list, "ID");
     s_about_reset = info_row(list, "Last reset");
+    button(list, "Check for update", COLOR_TEXT, on_check_update, NULL);
+    s_update_armed = false;
+    s_update_note = note(list, muse_settings_ui_gallery_persisted()
+                                   ? "Updates over Wi-Fi from GitHub. Photos and settings are kept."
+                                   : "Gallery photos are not saved to flash yet.");
     s_about_note = note(list, about_hint());
     s_fw_taps = 0;
 }
@@ -2447,6 +2492,8 @@ static void tick_about(void)
     muse_ble_status(&b);
     set_text(s_about_id, b.name);
     set_text(s_about_reset, muse_settings_ui_last_reset());
+    const char *update = muse_settings_ui_update_status();
+    if (update[0] && !s_update_armed) set_text(s_update_note, update);
     /* The tap counter goes back to the hint once the taps stop. */
     if (s_fw_taps && esp_timer_get_time() - s_fw_tap_us >= 3000000) {
         s_fw_taps = 0;
@@ -2914,7 +2961,7 @@ static void vib_leave(void)
 static void forget_controls(lv_obj_t *p)
 {
     if (p == s_aboutp) {
-        s_about_fw = s_about_note = NULL;
+        s_about_fw = s_about_note = s_update_note = NULL;
         s_fw_taps = 0;
     } else if (p == s_dev) {
         s_dev_sw = s_dev_tests = NULL;

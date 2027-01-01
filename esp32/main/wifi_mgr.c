@@ -34,6 +34,9 @@
 #include "freertos/timers.h"
 
 #include "link_events.h"
+#if CONFIG_MUSE_ENABLED
+#include "muse_clock.h"
+#endif
 
 static const char *TAG = "link.wifi";
 
@@ -115,8 +118,8 @@ static void (*s_link_up_hook)(void);   // wifi_mgr_on_link_up()
 // none writes back a copy read before another's change.
 static SemaphoreHandle_t s_sta_cfg_mutex;
 #define MAX_INITIAL_RETRY        3
-#define RECONNECT_BACKOFF_MIN_MS 1000
-#define RECONNECT_BACKOFF_MAX_MS 60000
+#define RECONNECT_BACKOFF_MIN_MS 500
+#define RECONNECT_BACKOFF_MAX_MS 5000 /* speed: never wait 60s in a call */
 
 static wifi_scan_entry_t s_cache[MAX_CACHED_SCANS];
 static int s_cache_count = 0;
@@ -611,6 +614,9 @@ static void event_handler(void *arg, esp_event_base_t base,
             }
         }
         s_retry = 0;
+#if CONFIG_MUSE_ENABLED
+        muse_clock_sync_wifi();   /* wall clock over SNTP: CLASS works after reboot, no phone needed */
+#endif
         s_keep_connected = true;
         s_reconnect_backoff_ms = RECONNECT_BACKOFF_MIN_MS;  // reset on success
         xEventGroupSetBits(s_events, BIT_CONNECTED | BIT_GOT_IP);

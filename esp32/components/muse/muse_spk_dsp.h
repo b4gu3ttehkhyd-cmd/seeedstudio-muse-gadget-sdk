@@ -141,7 +141,7 @@ void muse_spk_chain_reset(muse_spk_chain_t *c);
  * pass muse_spk_dsp_settings_ok; anything else returns false and leaves
  * *c and *on as they were (the defaults).
  */
-#define MUSE_SPK_DSP_BLOB_VER 1
+#define MUSE_SPK_DSP_BLOB_VER 2   /* v2: drop stale saved tuning that kept crackle defaults from applying */
 #define MUSE_SPK_DSP_BLOB_LEN 20
 void muse_spk_dsp_blob_pack(const muse_spk_dsp_cfg_t *c, bool on, uint8_t out[MUSE_SPK_DSP_BLOB_LEN]);
 bool muse_spk_dsp_blob_unpack(const uint8_t *blob, size_t len, muse_spk_dsp_cfg_t *c, bool *on);

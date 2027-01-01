@@ -102,6 +102,14 @@ void muse_hatch_turn_cancel(void);
  */
 #define MUSE_CHAT_PHOTO_MAX (256u * 1024u)
 bool muse_chat_attach_jpeg(char *jpeg_base64, size_t len, uint32_t note);
+/*
+ * A photo as its own turn (the gallery's "Send to Tofu"): posts the
+ * image alone to /chat/stream, no voice note needed, and the reply
+ * follows like a note's. Takes ownership in every case. False only if
+ * it can't be queued; a queued photo that fails on the wire reports
+ * through the turn events (MUSE_HATCH_EV_ERROR), never as sent.
+ */
+bool muse_chat_send_photo_jpeg(char *jpeg_base64, size_t len);
 /* The note muse_hatch_turn_begin() just started (voice task). */
 uint32_t muse_chat_note_id(void);
 
@@ -140,6 +148,32 @@ muse_chat_fail_t muse_chat_turn_failure(void);
  * reply (muse_hatch_turn_event and the rest), though nobody pressed anything.
  */
 bool muse_hatch_incoming(void);
+
+/* A held late/live reply is waiting, without taking it: the voice task
+ * must not rest (codecs/Wi-Fi down, screen asleep) past it, or a PTT
+ * check-back that arrives after the turn ends would never be spoken. */
+bool muse_hatch_incoming_pending(void);
+
+/* Every held row is main-chat text typed elsewhere: display it silently
+ * with a calm face, no talking animation. A held reply to a request this
+ * Charm started (PTT/photo check-back) is not silent and is spoken. */
+bool muse_hatch_incoming_silent(void);
+
+/*
+ * Fetch recent main-chat messages (GET /chat/history) over the session
+ * and put them on the Chat page, so opening it after boot/reconnect
+ * shows the chat instead of waiting for the next live message.
+ * Watcher only; a no-op elsewhere. Safe from any task.
+ */
+void muse_chat_fetch_history(void);
+
+/*
+ * The next voice turn is a Notes record, not conversation: audio
+ * streams quietly until Stop, then the transcript is posted to chat
+ * marked "This is a record: <transcript>" and no reply is spoken.
+ * Call before muse_hatch_turn_begin(); consumed by that turn.
+ */
+void muse_chat_record_turn(bool record);
 
 /*
  * The page of reply text holding what's being said after `played` frames of
